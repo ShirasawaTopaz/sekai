@@ -1,0 +1,17 @@
+{
+  "name": "sekai-desktop",
+  "productName": "Sekai",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Sekai desktop developer preview",
+  "main": "src/main.cjs",
+  "scripts": {
+    "start": "node scripts/stage.cjs && electron-forge start",
+    "package": "node scripts/stage.cjs --release && electron-forge package --platform=win32 --arch=x64",
+    "test": "node --test test/*.test.cjs"
+  },
+  "devDependencies": {
+    "@electron-forge/cli": "8.0.1",
+    "electron": "44.11.6"
+  }
+}

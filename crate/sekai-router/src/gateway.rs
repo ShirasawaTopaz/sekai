@@ -109,6 +109,14 @@ pub trait WorkerGateway: Send {
     fn cancel(&mut self, _cmd_id: u64) -> Result<(), GatewayError> {
         Err(GatewayError::new("unsupported", "该链路不支持取消"))
     }
+    fn cancel_worker(
+        &mut self,
+        _worker_id: &str,
+        _boot_id: u64,
+        cmd_id: u64,
+    ) -> Result<(), GatewayError> {
+        self.cancel(cmd_id)
+    }
     /// 控制面诊断快照（在途命令 / 晚到终态 / 计数 / 时钟状态）。
     ///
     /// 默认返回空快照；Direct/Mqtt 覆写为读取 IO 线程维护的快照（不阻塞）。
@@ -259,6 +267,7 @@ pub(crate) enum GatewayOp {
     /// 取消一条在途命令：IO 线程调 `ControlPlane::cancel`。
     Cancel {
         cmd_id: u64,
+        target: Option<(String, u64)>,
         reply: Sender<Result<(), GatewayError>>,
     },
     Shutdown,
@@ -325,6 +334,16 @@ impl WorkerGateway for GatewayHandle {
     fn cancel(&mut self, cmd_id: u64) -> Result<(), GatewayError> {
         let mut gateway = self.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         gateway.cancel(cmd_id)
+    }
+
+    fn cancel_worker(
+        &mut self,
+        worker_id: &str,
+        boot_id: u64,
+        cmd_id: u64,
+    ) -> Result<(), GatewayError> {
+        let mut gateway = self.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        gateway.cancel_worker(worker_id, boot_id, cmd_id)
     }
 
     fn diagnostics(&mut self) -> GatewayDiagnostics {
@@ -513,6 +532,7 @@ impl MqttGateway {
         self.requests
             .send(GatewayOp::Cancel {
                 cmd_id,
+                target: None,
                 reply: reply_tx,
             })
             .map_err(|_| GatewayError::new("link_lost", "MQTT IO 线程已退出"))?;
@@ -741,7 +761,7 @@ impl IoWorker {
                     accepted,
                     management,
                 }) => self.dispatch_call(request, reply, accepted, management),
-                Ok(GatewayOp::Cancel { cmd_id, reply }) => self.dispatch_cancel(cmd_id, reply),
+                Ok(GatewayOp::Cancel { cmd_id, reply, .. }) => self.dispatch_cancel(cmd_id, reply),
                 Ok(GatewayOp::Shutdown) => return true,
                 Err(TryRecvError::Empty) => return false,
                 Err(TryRecvError::Disconnected) => return true,

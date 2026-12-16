@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use crate::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
 use crate::json::Json;
+use crate::sha1::base64_encode;
 
 /// 默认最大输出 token。
 pub const DEFAULT_MAX_TOKENS: u32 = 4096;
@@ -94,6 +95,30 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// 多模态图片输入（仅当前轮 user 消息使用；只保留内存字节，不落盘）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageImage {
+    /// MIME 类型（由魔数嗅探得到，如 `image/png`）。
+    pub mime: String,
+    /// 原始图片字节。
+    pub bytes: Vec<u8>,
+}
+
+impl MessageImage {
+    /// 构造图片输入。
+    pub fn new(mime: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self {
+            mime: mime.into(),
+            bytes,
+        }
+    }
+
+    /// OpenAI 兼容 `image_url.url`：`data:<mime>;base64,<data>`。
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime, base64_encode(&self.bytes))
+    }
+}
+
 /// 对话消息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
@@ -101,6 +126,8 @@ pub struct Message {
     pub role: Role,
     /// 文本内容。
     pub content: Option<String>,
+    /// 当前轮附带的图片（仅 user 消息使用；历史消息为空）。
+    pub images: Vec<MessageImage>,
     /// assistant 的工具调用。
     pub tool_calls: Vec<ToolCall>,
     /// tool 消息对应的调用 id。
@@ -115,6 +142,7 @@ impl Message {
         Self {
             role: Role::System,
             content: Some(content.into()),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
             reasoning_content: None,
@@ -126,6 +154,19 @@ impl Message {
         Self {
             role: Role::User,
             content: Some(content.into()),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            reasoning_content: None,
+        }
+    }
+
+    /// 带图片的 user 消息（OpenAI 兼容多模态 content 数组）。
+    pub fn user_with_images(content: impl Into<String>, images: Vec<MessageImage>) -> Self {
+        Self {
+            role: Role::User,
+            content: Some(content.into()),
+            images,
             tool_calls: Vec::new(),
             tool_call_id: None,
             reasoning_content: None,
@@ -137,6 +178,7 @@ impl Message {
         Self {
             role: Role::Tool,
             content: Some(content.into()),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             reasoning_content: None,
@@ -152,6 +194,7 @@ impl Message {
         Self {
             role: Role::Assistant,
             content,
+            images: Vec::new(),
             tool_calls,
             tool_call_id: None,
             reasoning_content,
@@ -564,11 +607,35 @@ fn message_json(message: &Message) -> Json {
                 value.set("tool_call_id", Json::string(id.as_str()));
             }
         }
-        Role::System | Role::User => {
+        Role::System => {
             value.set(
                 "content",
                 Json::string(message.content.clone().unwrap_or_default()),
             );
+        }
+        Role::User => {
+            let text = message.content.clone().unwrap_or_default();
+            if message.images.is_empty() {
+                value.set("content", Json::string(text));
+            } else {
+                let mut parts = Vec::with_capacity(message.images.len() + 1);
+                if !text.is_empty() {
+                    parts.push(Json::object(vec![
+                        ("type", Json::string("text")),
+                        ("text", Json::string(text)),
+                    ]));
+                }
+                for image in &message.images {
+                    parts.push(Json::object(vec![
+                        ("type", Json::string("image_url")),
+                        (
+                            "image_url",
+                            Json::object(vec![("url", Json::string(image.data_url()))]),
+                        ),
+                    ]));
+                }
+                value.set("content", Json::Array(parts));
+            }
         }
     }
     value
@@ -973,6 +1040,57 @@ mod tests {
             tool_message.get("tool_call_id").and_then(Json::as_str),
             Some("call_1")
         );
+    }
+
+    #[test]
+    fn body_serializes_user_images_as_content_parts() {
+        let image = MessageImage::new("image/png", b"abc".to_vec());
+        let mut image_request = request(Vec::new());
+        image_request.messages = vec![
+            Message::system("sys"),
+            Message::user_with_images("看图", vec![image.clone()]),
+        ];
+        let body = build_chat_body(&config(), &image_request).unwrap();
+        let messages = body.get("messages").and_then(Json::as_array).unwrap();
+        let content = messages[1]
+            .get("content")
+            .and_then(Json::as_array)
+            .expect("带图 user 消息 content 应为数组");
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0].get("type").and_then(Json::as_str), Some("text"));
+        assert_eq!(content[0].get("text").and_then(Json::as_str), Some("看图"));
+        assert_eq!(
+            content[1].get("type").and_then(Json::as_str),
+            Some("image_url")
+        );
+        assert_eq!(
+            content[1]
+                .get_path(&["image_url", "url"])
+                .and_then(Json::as_str),
+            Some("data:image/png;base64,YWJj")
+        );
+
+        // 无文本时只输出图片 part；纯文本 user 仍保持字符串形态。
+        let image_only = message_json(&Message::user_with_images("", vec![image]));
+        let parts = image_only.get("content").and_then(Json::as_array).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            parts[0].get("type").and_then(Json::as_str),
+            Some("image_url")
+        );
+        let body = build_chat_body(&config(), &request(Vec::new())).unwrap();
+        let messages = body.get("messages").and_then(Json::as_array).unwrap();
+        assert_eq!(
+            messages[1].get("content").and_then(Json::as_str),
+            Some("hi")
+        );
+        assert!(
+            messages[1]
+                .get("content")
+                .and_then(Json::as_array)
+                .is_none()
+        );
+        let _ = image_request.messages.len();
     }
 
     #[test]

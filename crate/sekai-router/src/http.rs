@@ -47,6 +47,8 @@ pub struct HttpRequest {
     pub body: Vec<u8>,
     /// 端到端超时。
     pub timeout: Duration,
+    /// 可选响应体字节上限（图片下载等二进制接口防异常大响应）。
+    pub max_response_bytes: Option<usize>,
 }
 
 impl HttpRequest {
@@ -58,6 +60,7 @@ impl HttpRequest {
             headers: Vec::new(),
             body: Vec::new(),
             timeout: Duration::from_secs(60),
+            max_response_bytes: None,
         }
     }
 
@@ -80,6 +83,12 @@ impl HttpRequest {
     /// 设置超时。
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// 设置响应体字节上限。
+    pub fn max_response_bytes(mut self, limit: usize) -> Self {
+        self.max_response_bytes = Some(limit);
         self
     }
 }
@@ -128,6 +137,8 @@ pub enum HttpError {
     Helper(String),
     /// 需要 HTTPS helper 但当前环境找不到。
     NoHttpsHelper,
+    /// 响应体超过请求声明的上限。
+    ResponseTooLarge { limit: usize },
 }
 
 impl std::fmt::Display for HttpError {
@@ -143,6 +154,7 @@ impl std::fmt::Display for HttpError {
                 f,
                 "当前构建没有 HTTPS 能力：启用 tls feature（默认开）或用 {ENV_HTTPS_MODE}=helper 配置 node/curl（{ENV_NODE}/{ENV_CURL} 可指定路径）"
             ),
+            Self::ResponseTooLarge { limit } => write!(f, "响应超过大小上限（{limit} 字节）"),
         }
     }
 }
@@ -451,7 +463,7 @@ impl Default for StdHttpClient {
 
 impl HttpClient for StdHttpClient {
     fn execute(&mut self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
-        if request.url.starts_with("http://") {
+        let response = if request.url.starts_with("http://") {
             execute_plain(request)
         } else if request.url.starts_with("https://") {
             self.execute_https(request)
@@ -460,7 +472,13 @@ impl HttpClient for StdHttpClient {
                 "只支持 http/https：{}",
                 request.url
             )))
+        }?;
+        if let Some(limit) = request.max_response_bytes
+            && response.body.len() > limit
+        {
+            return Err(HttpError::ResponseTooLarge { limit });
         }
+        Ok(response)
     }
 }
 
@@ -601,7 +619,14 @@ fn send_and_read<S: Read + Write>(
     loop {
         match stream.read(&mut buf) {
             Ok(0) => break,
-            Ok(read) => raw.extend_from_slice(&buf[..read]),
+            Ok(read) => {
+                raw.extend_from_slice(&buf[..read]);
+                if let Some(limit) = request.max_response_bytes
+                    && raw.len() > limit.saturating_add(128 * 1024)
+                {
+                    return Err(HttpError::ResponseTooLarge { limit });
+                }
+            }
             Err(error)
                 if matches!(
                     error.kind(),

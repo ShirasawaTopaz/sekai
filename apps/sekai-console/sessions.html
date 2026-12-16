@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Sekai · 工作区</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/sessions.js"></script>
+</head>
+<body class="desktop">
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="identity"><span class="brand-icon" aria-hidden="true">✦</span><strong>Sekai</strong></div>
+      <nav class="desktop-nav" aria-label="主导航">
+        <a aria-current="page" href="/">工作台</a><a href="/devices">设备</a>
+      </nav>
+      <div class="actions">
+        <button class="button secondary" id="quick-toggle" type="button">快捷窗口</button>
+        <button class="button secondary" id="settings" type="button">模型设置</button>
+        <button class="button secondary" id="notifications" type="button" hidden>启用通知</button>
+        <button class="button secondary" id="migrate-profile" type="button">导出桌面数据</button>
+        <button class="button secondary" id="restart-host" type="button" hidden>重启本机宿主</button>
+        <div class="connection" id="connection" role="status">正在连接</div>
+      </div>
+    </div>
+  </header>
+  <main class="shell">
+    <p class="notice" id="notice" role="status" hidden></p>
+    <div class="workspace desktop-grid">
+      <aside class="fleet" aria-label="会话导航">
+        <div class="pane-head"><h2>工作区</h2><button class="button secondary" id="pick-workspace" type="button">选择文件夹</button></div>
+        <form id="create-workspace" class="session-form">
+          <details><summary>手动输入路径</summary>
+            <label class="field">工作区路径<input name="path" placeholder="绝对目录路径" required></label>
+            <div class="actions"><button class="button secondary" type="submit">添加</button><button class="button secondary" id="relocate" type="button">重新定位</button></div>
+          </details>
+        </form>
+        <div class="session-form">
+          <label class="field">当前工作区<select id="workspaces"></select></label>
+          <button class="button secondary" type="button" id="close-workspace" hidden>关闭工作区</button>
+        </div>
+        <div class="pane-head"><h2>会话</h2><button class="button secondary" type="button" id="new-session">新会话</button></div>
+        <nav id="sessions" class="devices" aria-label="会话"></nav>
+        <div id="plugin-navigation" class="actions" hidden></div>
+        <div id="plugin-sidebar" class="actions" hidden></div>
+        <div class="pane-head"><h2>运行记录</h2><span class="count" id="pending-count"></span></div>
+        <div class="session-form run-filters">
+          <label class="field">搜索任务<input type="search" id="run-search" placeholder="按任务名或设备搜索"></label>
+          <label class="field">任务状态<select id="run-filter"><option value="">全部任务</option><option value="pending">待处理</option><option value="workspace">本机工作区</option><option value="device">设备任务</option></select></label>
+          <nav id="recent" class="run-list" aria-label="运行记录"></nav>
+        </div>
+        <details class="session-form" id="plugins">
+          <summary>插件</summary>
+          <form id="install-plugin" class="session-form">
+            <label class="field">插件清单<input name="manifest" placeholder="清单文件的绝对路径" required></label>
+            <fieldset>
+              <legend>授予宿主能力</legend>
+              <label><input type="checkbox" name="grant" value="tools">工具</label>
+              <label><input type="checkbox" name="grant" value="model">模型</label>
+              <label><input type="checkbox" name="grant" value="panels">面板</label>
+              <label><input type="checkbox" name="grant" value="events">事件</label>
+              <label><input type="checkbox" name="grant" value="services">调用插件服务</label>
+              <label id="desktop-ui-grant" hidden><input type="checkbox" name="grant" value="desktop_ui">桌面插件页面</label>
+            </fieldset>
+            <label><input type="checkbox" name="trusted" required>信任此可执行文件以本机用户身份运行</label>
+            <button class="button secondary" type="submit">安装或升级</button>
+          </form>
+          <div id="plugin-list"></div>
+          <label id="layout-control" class="field" hidden>工作区布局<select id="layout"></select></label>
+          <details class="session-form"><summary>安装与启停记录</summary><div id="plugin-changes"></div></details>
+        </details>
+      </aside>
+      <section class="main-pane session-pane" aria-labelledby="session-title">
+        <section id="quick-device" class="session-form" hidden>
+          <form id="quick-form" class="quick-form">
+            <div class="actions"><button class="button secondary" id="quick-folder" type="button">选择工作区</button><a class="button secondary" href="/devices">设备管理</a></div>
+            <label class="field">当前工作区<select id="quick-workspaces"></select></label>
+            <label class="field">目标会话<select id="quick-sessions"></select></label>
+            <details>
+              <summary>查询设备系统信息</summary>
+              <fieldset><legend>设备</legend><div id="quick-targets"></div></fieldset>
+              <button class="button secondary" id="refresh-quick-targets" type="button">刷新设备</button>
+              <button class="button secondary" type="submit">查询所选设备</button>
+            </details>
+          </form>
+          <div id="quick-results" aria-live="polite"></div>
+        </section>
+        <header class="session-head">
+          <div><p class="scope" id="scope-label">本机工作区</p><h1 id="session-title">开始一项任务</h1></div>
+          <div class="actions"><span id="run-status" class="status-pill" role="status" hidden></span><button class="button secondary" id="rename-session" hidden type="button">重命名</button><button class="button secondary" id="show-details" type="button">运行详情</button></div>
+        </header>
+        <div id="plugin-toolbar" class="actions" hidden></div>
+        <div id="plugin-statusbar" class="actions" hidden></div>
+        <section id="plugin-page" class="session-form" hidden>
+          <div class="pane-head"><h2 id="plugin-page-title"></h2><button class="button secondary" id="close-plugin-page" type="button">关闭</button></div>
+          <div id="plugin-viewport"></div>
+        </section>
+        <section class="first-task" id="first-task">
+          <p id="welcome-text">选择一个文件夹，开始在本机查看项目。</p>
+          <button class="button secondary" id="example" type="button">找出项目的测试入口</button>
+        </section>
+        <div id="conversation" class="conversation" aria-live="polite"></div>
+        <p id="run-text" class="session-form" hidden></p>
+        <section id="approval" class="session-form" aria-labelledby="approval-title" hidden>
+          <h3 id="approval-title"></h3>
+          <p class="scope" id="approval-scope"></p>
+          <div id="approval-preview"></div>
+          <div class="actions">
+            <button class="button primary" type="button" id="approve">允许本次</button>
+            <button class="button secondary" type="button" id="decline">拒绝</button>
+            <button class="button secondary" type="button" id="adjust">调整要求</button>
+          </div>
+        </section>
+        <form id="run" class="session-form composer" hidden>
+          <label class="field">任务<textarea name="prompt" maxlength="16000" rows="3" required placeholder="描述你希望 Sekai 完成的工作"></textarea></label>
+          <div id="references" class="actions"></div>
+          <div class="actions">
+            <button class="button secondary" id="attach-trigger" type="button">添加文件</button><input type="file" id="attach-files" multiple hidden>
+            <button class="button secondary" type="button" id="attach-session">引用当前会话</button>
+            <button class="button secondary" type="button" id="save-template">保存为模板</button>
+            <select id="templates" aria-label="使用任务模板"><option value="">使用模板</option></select>
+          </div>
+          <p class="scope" id="model-disclosure"></p>
+          <div class="composer-options">
+          <label class="field">模型<select name="model"><option value="">默认模型</option></select></label>
+          <label class="field">运行模式
+            <select name="mode">
+              <option value="plan">计划 · 只读</option>
+              <option value="draft">生成可编辑计划 · 只读</option>
+              <option value="work">工作 · 逐次批准变更和命令</option>
+            </select>
+          </label>
+          <div class="actions">
+            <button class="button secondary" type="button" id="edit-plan" hidden>审阅计划</button>
+            <button class="button primary" type="submit">运行</button>
+            <button class="button secondary" id="quick-run" type="button" hidden>在主窗口查看运行</button>
+            <button class="button secondary" type="button" id="cancel" hidden>请求取消</button>
+          </div>
+          </div>
+        </form>
+      </section>
+      <aside class="run-inspector" id="run-inspector" aria-labelledby="inspector-title">
+        <div class="pane-head"><h2 id="inspector-title">本次运行</h2><button class="button secondary" id="close-details" type="button">关闭</button></div>
+        <div class="inspector-body"><label class="field">查看运行<select id="inspect-run"></select></label><p id="run-activity" class="scope"></p><div id="evidence"></div></div>
+      </aside>
+    </div>
+  </main>
+  <dialog id="model-dialog">
+    <div class="dialog-head"><h2>模型设置</h2><button type="button" class="button secondary" data-dismiss>关闭</button></div>
+    <form id="model-form" class="session-form">
+      <p id="model-status"></p>
+      <label class="field">DeepSeek API Key<input name="key" type="password" autocomplete="off" required></label>
+      <p class="scope">密钥在当前宿主进程有效。也可通过 DEEPSEEK_API_KEY 启动。</p>
+      <button class="button primary" type="submit">应用</button>
+    </form>
+  </dialog>
+  <dialog id="plan-dialog">
+    <div class="dialog-head"><h2>审阅计划</h2><button type="button" class="button secondary" data-dismiss>关闭</button></div>
+    <form id="plan-form" class="session-form">
+      <label class="field">目标、步骤与验证方式<textarea name="plan" rows="12" required maxlength="15000"></textarea></label>
+      <button class="button primary" type="submit">将计划载入工作模式</button>
+    </form>
+  </dialog>
+  <dialog id="file-dialog">
+    <div class="dialog-head"><h2>文件预览</h2><button type="button" class="button secondary" data-dismiss>关闭</button></div>
+    <pre id="file-preview" class="evidence-output" tabindex="0"></pre>
+  </dialog>
+  <dialog id="template-dialog">
+    <div class="dialog-head"><h2>保存任务模板</h2><button type="button" class="button secondary" data-dismiss>关闭</button></div>
+    <form id="template-form" class="session-form">
+      <label class="field">名称<input name="name" required maxlength="80"></label>
+      <label class="field">任务与待填参数<textarea name="task" rows="4" maxlength="12000" required></textarea></label>
+      <p class="scope">使用 {{参数名}} 标出每次运行时需要填写的内容。</p>
+      <label class="field">预期成果<input name="output" maxlength="400"></label>
+      <label class="field">验证方式<input name="checks" maxlength="400"></label>
+      <button class="button primary" type="submit">保存模板</button>
+    </form>
+  </dialog>
+  <dialog id="template-input-dialog">
+    <div class="dialog-head"><h2>填写模板参数</h2><button type="button" class="button secondary" data-dismiss>关闭</button></div>
+    <form id="template-input-form" class="session-form">
+      <div id="template-inputs"></div>
+      <button class="button primary" type="submit">载入任务</button>
+    </form>
+  </dialog>
+</body>
+</html>

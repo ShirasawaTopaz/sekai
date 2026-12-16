@@ -28,18 +28,20 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::agent::{CancelToken, ConversationContext, ConversationTurn};
-use crate::config::{Config, FeishuConfig, FeishuTaskAdminConfig, LinkMode};
+use crate::config::{Config, FeishuConfig, FeishuTaskAdminConfig, ImageConfig, LinkMode};
+use crate::feishu_reminders::{self, Reminders};
 use crate::feishu_task_policy::{Mutation, MutationResult};
 use crate::gateway::{GatewayHandle, WorkerGateway};
 use crate::http::{HttpClient, HttpRequest, ReadWrite, StdHttpClient, connect_tls_stream};
+use crate::image_gen::{GeneratedImage, ImageClient, sniff_format};
 use crate::json::Json;
-use crate::llm::ChatClient;
+use crate::llm::{ChatClient, MessageImage};
 use crate::pbbp::{Frame, METHOD_CONTROL, METHOD_DATA};
 use crate::prompt_server::{
     CODE_AGENT_ERROR, CODE_BUSY, CODE_LLM_UNAVAILABLE, CODE_NO_WORKERS, CODE_NOT_LINKED,
@@ -77,6 +79,16 @@ const FRAGMENT_TTL: Duration = Duration::from_secs(5);
 const MAX_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
 /// 非事件 DATA 帧忽略（V1 无卡片回调）。
 const EVENT_MESSAGE_RECEIVE: &str = "im.message.receive_v1";
+/// 飞书上传图片端点（§4.5）。
+const IMAGE_UPLOAD_PATH: &str = "/open-apis/im/v1/images";
+/// 飞书消息 REST 前缀（资源下载与引用消息查询，§4.6）。
+const IM_MESSAGES_PATH: &str = "/open-apis/im/v1/messages";
+/// 单条入站飞书消息最多读取的图片数。
+const MAX_INBOUND_IMAGES: usize = 4;
+/// 单张入站图片字节上限（飞书消息图片上限 10 MiB）。
+const MAX_INBOUND_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// 单条消息所有入站图片原始字节合计上限。
+const MAX_INBOUND_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// token 失效错误码：强制刷新后重试一次（§4.1，以官方 SDK 对拍为准）。
 const TOKEN_INVALID_CODES: [i64; 2] = [99991663, 99991661];
 /// 会话上下文单条文本上限（用户/助手各 4 KiB；与回复上限同量级）。
@@ -86,23 +98,31 @@ const MAX_CONTEXT_BYTES: usize = 32 * 1024;
 /// 会话上下文最多跟踪的会话数（超出时 LRU 淘汰）。
 const MAX_CONTEXT_SESSIONS: usize = 256;
 
-/// 事件已收到、正在处理的 IM 提示（`SEKAI_FEISHU_ACK=off` 关闭）。
-const ACK_TEXT: &str = "已收到，正在处理…";
+/// 快任务直接回复结果，慢任务才在原消息下提示（`SEKAI_FEISHU_ACK=off` 关闭）。
+const PROGRESS_DELAY: Duration = Duration::from_secs(2);
+const ACK_TEXT: &str = "正在处理。可回复原请求发送 /status 查看进度，或 /cancel 取消。";
+const RECENT_RESULTS: usize = 64;
+const RESULT_PAGE_BYTES: usize = MAX_REPLY_BYTES - 256;
 /// 未授权提示。
 const DENIED_TEXT: &str = "未授权：本机器人未向你开放";
 /// 超速提示。
 const RATE_TEXT: &str = "请求过于频繁，请稍后再试";
 /// 非文本消息提示。
 const NON_TEXT_TEXT: &str = "V1 仅支持文本消息";
+/// 图片读取未启用时对图片/富文本消息的提示。
+const IMAGE_DISABLED_TEXT: &str = "当前未启用图片读取功能";
+/// 纯图片无附带文本时交给模型的兜底提示。
+const IMAGE_ONLY_PROMPT: &str = "请查看并分析我发送的图片。";
+/// 单条消息图片数超限提示。
+const IMAGE_TOO_MANY_TEXT: &str = "单条消息最多支持 4 张图片";
+/// 图片标识无效/缺失提示。
+const IMAGE_INVALID_TEXT: &str = "无法读取图片：图片标识无效或缺失";
 /// 空文本使用提示。
-const USAGE_TEXT: &str = "直接发文本，或 /status /cancel";
+const USAGE_TEXT: &str = "直接发送请求，或用 /help 查看用法。";
 /// 文本超限提示。
 const TOO_LONG_TEXT: &str = "消息过长：请控制在 8192 字节以内";
-/// 同 chat 在途提示。
-const BUSY_CHAT_TEXT: &str = "上一条还在处理中，可发送 /cancel 中止";
-/// 未知命令提示。
-const COMMANDS_TEXT: &str =
-    "可用命令：/cancel 中止当前任务，/status 查看状态；其余输入直接作为指令";
+/// 同会话在途提示。
+const BUSY_CHAT_TEXT: &str = "此会话已有任务在处理。本次请求未接收，请在上一条结束后重发。";
 /// `/cancel` 已置位。
 const CANCEL_OK_TEXT: &str = "已请求取消";
 /// `/cancel` 无在途运行。
@@ -131,16 +151,22 @@ pub struct FeishuOptions {
     pub allow_chats: Vec<String>,
     /// 可选的飞书动态 Task 管理配置。
     pub task_admin: Option<FeishuTaskAdminConfig>,
+    /// Optional persisted reminder file.
+    pub reminder_file: Option<std::path::PathBuf>,
     /// 收到消息先回「正在处理」。
     pub ack: bool,
     /// 每消息 agent 步数上限（None = 随全局）。
     pub max_steps: Option<u32>,
     /// 每会话保留的最近问答轮数（0 = 只注入会话元数据）。
     pub context_turns: usize,
+    /// 读取用户传入/引用的飞书图片并交给 LLM（`SEKAI_FEISHU_IMAGE_INPUT`）。
+    pub image_input: bool,
     /// Worker 链路类型（`/status` 展示用）。
     pub link: LinkMode,
     /// REST 单请求超时。
     pub http_timeout: Duration,
+    /// 图像生成配置（`SEKAI_IMAGE_*`；None = 关闭画图工具）。
+    pub image: Option<ImageConfig>,
 }
 
 impl std::fmt::Debug for FeishuOptions {
@@ -152,11 +178,14 @@ impl std::fmt::Debug for FeishuOptions {
             .field("allow_users", &self.allow_users)
             .field("allow_chats", &self.allow_chats)
             .field("task_admin_configured", &self.task_admin.is_some())
+            .field("reminders_configured", &self.reminder_file.is_some())
             .field("ack", &self.ack)
             .field("max_steps", &self.max_steps)
             .field("context_turns", &self.context_turns)
+            .field("image_input", &self.image_input)
             .field("link", &self.link)
             .field("http_timeout", &self.http_timeout)
+            .field("images_configured", &self.image.is_some())
             .finish()
     }
 }
@@ -172,11 +201,14 @@ impl FeishuOptions {
             allow_users: feishu.allow_users.clone(),
             allow_chats: feishu.allow_chats.clone(),
             task_admin: feishu.task_admin.clone(),
+            reminder_file: feishu.reminder_file.clone(),
             ack: feishu.ack,
             max_steps: feishu.max_steps,
             context_turns: feishu.context_turns,
+            image_input: feishu.image_input,
             link: config.link,
             http_timeout: HTTP_TIMEOUT,
+            image: config.image.clone(),
         }
     }
 }
@@ -234,10 +266,19 @@ pub fn run_with_ingress<C: ChatClient + Clone + Send + 'static>(
     start_ingress(Arc::clone(&core));
 
     let rest = Arc::new(RestClient::new(&options));
-    let chat_runs: Arc<Mutex<HashMap<String, CancelToken>>> = Arc::new(Mutex::new(HashMap::new()));
+    let runs = Arc::new(Mutex::new(RunStore::default()));
     let active_runs = Arc::new(AtomicUsize::new(0));
     let history = Arc::new(Mutex::new(HistoryStore::new()));
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let reminders = options.reminder_file.as_deref().and_then(|path| {
+        match Reminders::open(path, &options.app_id) {
+            Ok(store) => Some(store),
+            Err(error) => {
+                eprintln!("sekai-router: 飞书提醒未启用：{error}");
+                None
+            }
+        }
+    });
 
     let dispatcher = Dispatcher::<C> {
         core,
@@ -248,9 +289,10 @@ pub fn run_with_ingress<C: ChatClient + Clone + Send + 'static>(
         seen: DedupWindow::new(DEDUP_CAPACITY),
         rates: HashMap::new(),
         denied_reply_at: HashMap::new(),
-        chat_runs: Arc::clone(&chat_runs),
+        runs: Arc::clone(&runs),
         active_runs: Arc::clone(&active_runs),
         history,
+        reminders,
     };
     let dispatch_thread = thread::Builder::new()
         .name(String::from("sekai-feishu-dispatch"))
@@ -263,9 +305,9 @@ pub fn run_with_ingress<C: ChatClient + Clone + Send + 'static>(
     stop.store(true, Ordering::SeqCst);
 
     // 优雅收尾：取消在途运行，最多等 2s 让运行线程回复/记审计。
-    if let Ok(map) = chat_runs.lock() {
-        for token in map.values() {
-            token.cancel();
+    if let Ok(runs) = runs.lock() {
+        for run in runs.active.values() {
+            run.cancel.cancel();
         }
     }
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -812,6 +854,8 @@ enum RestError {
     Api { code: i64, message: String },
     /// 响应结构非法。
     Protocol(String),
+    /// 响应或图片超过大小上限。
+    TooLarge { limit: usize },
 }
 
 impl std::fmt::Display for RestError {
@@ -821,6 +865,7 @@ impl std::fmt::Display for RestError {
             RestError::Http { status } => write!(f, "HTTP {status}"),
             RestError::Api { code, message } => write!(f, "飞书错误 code={code}：{message}"),
             RestError::Protocol(message) => write!(f, "响应非法：{message}"),
+            RestError::TooLarge { limit } => write!(f, "内容超过大小上限（{limit} 字节）"),
         }
     }
 }
@@ -882,6 +927,30 @@ impl RestClient {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<(u16, String), RestError> {
+        let (status, bytes) = self.http_send_bytes(method, url, headers, body)?;
+        Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// 单次 HTTP 请求并保留原始响应字节（图片接口等二进制响应使用）。
+    fn http_send_bytes(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), RestError> {
+        self.http_send_bytes_limited(method, url, headers, body, None)
+    }
+
+    /// 同 [`Self::http_send_bytes`]，可选限制响应体字节数防止异常大响应。
+    fn http_send_bytes_limited(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        max_response_bytes: Option<usize>,
+    ) -> Result<(u16, Vec<u8>), RestError> {
         let mut client = self.http.lock().unwrap_or_else(|p| p.into_inner());
         let mut request = HttpRequest::new(method, url);
         for (name, value) in headers {
@@ -889,10 +958,14 @@ impl RestClient {
         }
         request.body = body.to_vec();
         request.timeout = self.timeout;
+        request.max_response_bytes = max_response_bytes;
         match client.execute(&request) {
-            Ok(response) => Ok((response.status, response.body_text())),
+            Ok(response) => Ok((response.status, response.body)),
             Err(crate::http::HttpError::Timeout) => {
                 Err(RestError::Network(String::from("请求超时")))
+            }
+            Err(crate::http::HttpError::ResponseTooLarge { limit }) => {
+                Err(RestError::TooLarge { limit })
             }
             // 传输错误可携带 URL/query 或 helper 输出，不能向调用方透传。
             Err(_) => Err(RestError::Network(String::from("连接或读写失败"))),
@@ -987,26 +1060,43 @@ impl RestClient {
         body: &Json,
         im_retry: bool,
     ) -> Result<Json, RestError> {
-        let method = method.to_ascii_uppercase();
-        let retry_transient = im_retry || method == "GET";
-        let url = format!("{}{}", self.domain, path);
-        let payload = if method == "GET" || method == "DELETE" {
+        let method_upper = method.to_ascii_uppercase();
+        let retry_transient = im_retry || method_upper == "GET";
+        let payload = if method_upper == "GET" || method_upper == "DELETE" {
             String::new()
         } else {
             body.to_compact_string()
         };
+        let content_type = (!payload.is_empty()).then_some("application/json");
+        self.api_request_raw(
+            method,
+            path,
+            content_type,
+            payload.as_bytes(),
+            retry_transient,
+        )
+    }
+
+    /// 带鉴权与业务码校验的原始请求；`content_type=None` 时不附带内容类型。
+    fn api_request_raw(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        payload: &[u8],
+        retry_transient: bool,
+    ) -> Result<Json, RestError> {
+        let method = method.to_ascii_uppercase();
+        let url = format!("{}{}", self.domain, path);
         let mut token = self.token(None)?;
         let mut refreshed = false;
         let mut retries = 0u64;
         loop {
             let mut headers = vec![(String::from("Authorization"), format!("Bearer {token}"))];
-            if !payload.is_empty() {
-                headers.push((
-                    String::from("Content-Type"),
-                    String::from("application/json"),
-                ));
+            if let Some(content_type) = content_type {
+                headers.push((String::from("Content-Type"), String::from(content_type)));
             }
-            let error = match self.http_send(&method, &url, &headers, payload.as_bytes()) {
+            let error = match self.http_send(&method, &url, &headers, payload) {
                 Ok((status, text)) if (200..300).contains(&status) => {
                     let json = Json::parse(&text)
                         .map_err(|_| RestError::Protocol(String::from("响应不是合法 JSON")));
@@ -1152,29 +1242,196 @@ impl RestClient {
         })
     }
 
-    /// 回复原消息（答案，§4.2）。
+    /// 回复原消息（§4.2）。
     fn reply_text(&self, message_id: &str, text: &str) -> Result<(), RestError> {
-        let body = Json::object(vec![
-            ("msg_type", Json::string("text")),
-            ("content", Json::string(text_content(text))),
-        ]);
-        let path = format!("/open-apis/im/v1/messages/{message_id}/reply");
+        let (path, body) = text_reply(message_id, text);
         self.api_call("POST", &path, &body).map(|_| ())
+    }
+
+    fn reply_progress(&self, message_id: &str) {
+        let (path, body) = text_reply(message_id, ACK_TEXT);
+        let _ = self.execute_api("POST", &path, &body, false);
     }
 
     /// 主动发送到会话（ack 与提示，§4.2）。
     fn send_text(&self, chat_id: &str, text: &str) -> Result<(), RestError> {
+        self.send_text_with_retry(chat_id, text, true)
+    }
+
+    fn send_text_with_retry(
+        &self,
+        chat_id: &str,
+        text: &str,
+        retry: bool,
+    ) -> Result<(), RestError> {
         let body = Json::object(vec![
             ("receive_id", Json::string(chat_id)),
             ("msg_type", Json::string("text")),
             ("content", Json::string(text_content(text))),
         ]);
+        self.execute_api(
+            "POST",
+            "/open-apis/im/v1/messages?receive_id_type=chat_id",
+            &body,
+            retry,
+        )
+        .map(|_| ())
+    }
+
+    /// 上传图片到飞书并返回 image_key（multipart/form-data，≤10 MiB）。
+    fn upload_image(&self, image: &GeneratedImage) -> Result<String, RestError> {
+        let boundary = upload_boundary(image);
+        let payload = multipart_image_body(&boundary, image);
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let response = self.api_request_raw(
+            "POST",
+            IMAGE_UPLOAD_PATH,
+            Some(&content_type),
+            &payload,
+            true,
+        )?;
+        response
+            .get_path(&["data", "image_key"])
+            .and_then(Json::as_str)
+            .filter(|key| !key.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| RestError::Protocol(String::from("上传图片响应缺少 data.image_key")))
+    }
+
+    /// 以图片消息回复原消息。
+    fn reply_image(&self, message_id: &str, image_key: &str) -> Result<(), RestError> {
+        let path = format!("/open-apis/im/v1/messages/{message_id}/reply");
+        let body = image_message_body(image_key);
+        self.api_call("POST", &path, &body).map(|_| ())
+    }
+
+    /// 主动向会话发送图片消息（本期运行回路用 reply_image；保留后端口径）。
+    #[allow(dead_code)]
+    fn send_image(&self, chat_id: &str, image_key: &str) -> Result<(), RestError> {
+        let mut body = image_message_body(image_key);
+        body.set("receive_id", Json::string(chat_id));
         self.api_call(
             "POST",
             "/open-apis/im/v1/messages?receive_id_type=chat_id",
             &body,
         )
         .map(|_| ())
+    }
+
+    /// 读取引用消息的类型与原始 content 字符串（§4.6 引用图片）。
+    fn get_message(&self, message_id: &str) -> Result<QuotedMessage, RestError> {
+        if !valid_path_segment(message_id) {
+            return Err(RestError::Protocol(String::from("引用消息 id 非法")));
+        }
+        let path = format!("{IM_MESSAGES_PATH}/{message_id}");
+        let response = self.execute_api("GET", &path, &Json::object(Vec::new()), false)?;
+        let item = response
+            .get_path(&["data", "items"])
+            .and_then(Json::as_array)
+            .and_then(|items| items.first())
+            .ok_or_else(|| RestError::Protocol(String::from("引用消息响应缺少 data.items")))?;
+        let msg_type = json_string(item.get("msg_type")).unwrap_or_default();
+        let content = item
+            .get("body")
+            .and_then(|body| body.get("content"))
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Ok(QuotedMessage { msg_type, content })
+    }
+
+    /// 下载消息中的图片资源（§4.6；仅接受支持格式且 ≤10 MiB）。
+    fn download_image(&self, message_id: &str, image_key: &str) -> Result<MessageImage, RestError> {
+        if !valid_path_segment(message_id) || !valid_path_segment(image_key) {
+            return Err(RestError::Protocol(String::from("图片标识非法")));
+        }
+        let path = format!("{IM_MESSAGES_PATH}/{message_id}/resources/{image_key}?type=image");
+        let bytes = self.api_get_binary(&path)?;
+        if bytes.len() > MAX_INBOUND_IMAGE_BYTES {
+            return Err(RestError::TooLarge {
+                limit: MAX_INBOUND_IMAGE_BYTES,
+            });
+        }
+        let format = sniff_format(&bytes)
+            .ok_or_else(|| RestError::Protocol(String::from("不支持的图片格式")))?;
+        Ok(MessageImage::new(format.mime(), bytes))
+    }
+
+    /// 带鉴权/有限重试的二进制 GET（飞书消息资源接口返回原始图片字节）。
+    fn api_get_binary(&self, path: &str) -> Result<Vec<u8>, RestError> {
+        let url = format!("{}{}", self.domain, path);
+        let mut token = self.token(None)?;
+        let mut refreshed = false;
+        let mut retries = 0u64;
+        loop {
+            let headers = vec![(String::from("Authorization"), format!("Bearer {token}"))];
+            let error = match self.http_send_bytes_limited(
+                "GET",
+                &url,
+                &headers,
+                &[],
+                Some(MAX_INBOUND_IMAGE_BYTES.saturating_add(64 * 1024)),
+            ) {
+                Ok((status, bytes)) if (200..300).contains(&status) => {
+                    if let Some(json) = parse_json_bytes(&bytes)
+                        && let Some(code) = json.get("code").and_then(Json::as_i64)
+                    {
+                        if code == 0 {
+                            return Err(RestError::Protocol(String::from("资源响应不是图片数据")));
+                        }
+                        if TOKEN_INVALID_CODES.contains(&code) && !refreshed {
+                            refreshed = true;
+                            token = self.token(Some(&token))?;
+                            continue;
+                        }
+                        return Err(RestError::Api {
+                            code,
+                            message: api_message_redacted(&json, &[&self.app_secret, &token]),
+                        });
+                    }
+                    if bytes.len() > MAX_INBOUND_IMAGE_BYTES {
+                        return Err(RestError::TooLarge {
+                            limit: MAX_INBOUND_IMAGE_BYTES,
+                        });
+                    }
+                    if bytes.is_empty() {
+                        return Err(RestError::Protocol(String::from("图片响应为空")));
+                    }
+                    return Ok(bytes);
+                }
+                Ok((401, _)) if !refreshed => {
+                    refreshed = true;
+                    token = self.token(Some(&token))?;
+                    continue;
+                }
+                Ok((status, _)) if status == 429 || (500..=599).contains(&status) => {
+                    RestError::Http { status }
+                }
+                Ok((status, bytes)) => {
+                    if let Some(json) = parse_json_bytes(&bytes)
+                        && let Some(code) = json.get("code").and_then(Json::as_i64)
+                        && code != 0
+                    {
+                        if TOKEN_INVALID_CODES.contains(&code) && !refreshed {
+                            refreshed = true;
+                            token = self.token(Some(&token))?;
+                            continue;
+                        }
+                        return Err(RestError::Api {
+                            code,
+                            message: api_message_redacted(&json, &[&self.app_secret, &token]),
+                        });
+                    }
+                    RestError::Http { status }
+                }
+                Err(error) => error,
+            };
+            if retries == 2 {
+                return Err(error);
+            }
+            retries += 1;
+            thread::sleep(Duration::from_secs(retries));
+        }
     }
 }
 
@@ -1186,8 +1443,68 @@ impl crate::feishu_api::FeishuApi for RestClient {
 }
 
 /// `content` 字段是 JSON 字符串（二次编码，§5.1）。
+fn text_reply(message_id: &str, text: &str) -> (String, Json) {
+    let path = format!("/open-apis/im/v1/messages/{message_id}/reply");
+    let body = Json::object(vec![
+        ("msg_type", Json::string("text")),
+        ("content", Json::string(text_content(text))),
+    ]);
+    (path, body)
+}
+
 fn text_content(text: &str) -> String {
     Json::object(vec![("text", Json::string(text))]).to_compact_string()
+}
+
+/// 图片消息 body（回复与主动发送共用；主动发送另加 receive_id）。
+fn image_message_body(image_key: &str) -> Json {
+    Json::object(vec![
+        ("msg_type", Json::string("image")),
+        ("content", Json::string(image_content(image_key))),
+    ])
+}
+
+fn image_content(image_key: &str) -> String {
+    Json::object(vec![("image_key", Json::string(image_key))]).to_compact_string()
+}
+
+/// 构造飞书图片上传的 multipart/form-data 请求体（字段：image_type=message, image）。
+fn multipart_image_body(boundary: &str, image: &GeneratedImage) -> Vec<u8> {
+    let mut body = Vec::with_capacity(image.bytes.len() + 256);
+    let head = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"image_type\"\r\n\r\nmessage\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+        image.filename(),
+        image.mime(),
+    );
+    body.extend_from_slice(head.as_bytes());
+    body.extend_from_slice(&image.bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// 为图片上传生成不与图片内容冲突的 multipart boundary。
+fn upload_boundary(image: &GeneratedImage) -> String {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    loop {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let boundary = format!(
+            "----sekai-image-{:x}-{:x}-{:x}",
+            std::process::id(),
+            nanos,
+            sequence
+        );
+        if !image
+            .bytes
+            .windows(boundary.len())
+            .any(|window| window == boundary.as_bytes())
+        {
+            return boundary;
+        }
+    }
 }
 
 /// 飞书错误响应的 `msg` 文本（截断到 200 字符）。
@@ -1214,6 +1531,148 @@ fn api_message_redacted(json: &Json, secrets: &[&str]) -> String {
         message = message.replace(secret, "<redacted>");
     }
     message.chars().take(200).collect()
+}
+
+/// 引用消息的查询结果（`GET /open-apis/im/v1/messages/{id}`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuotedMessage {
+    msg_type: String,
+    content: String,
+}
+
+/// path 段安全校验：飞书消息/图片 id 仅允许 ASCII 字母数字与 `_-.`。
+fn valid_path_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+/// 把响应字节解析为 JSON（失败返回 None；调用方决定按二进制还是错误处理）。
+fn parse_json_bytes(bytes: &[u8]) -> Option<Json> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| Json::parse(text).ok())
+}
+
+/// 从 `{"image_key":"..."}` 提取合法图片标识。
+fn image_key_of(body: &Json) -> Option<String> {
+    json_string(body.get("image_key")).filter(|key| valid_path_segment(key))
+}
+
+/// 按消息类型解析 `content`（二次编码 JSON 字符串）为文本与图片列表。
+fn parse_message_content(message_type: &str, raw: &str) -> (String, Vec<String>) {
+    let Ok(body) = Json::parse(raw) else {
+        return (String::new(), Vec::new());
+    };
+    match message_type {
+        "text" => (
+            json_string(body.get("text")).unwrap_or_default(),
+            Vec::new(),
+        ),
+        "image" => {
+            let images = image_key_of(&body).into_iter().collect();
+            (String::new(), images)
+        }
+        "post" => parse_post_content(&body),
+        _ => (String::new(), Vec::new()),
+    }
+}
+
+/// 解析飞书 `post` 富文本：兼容 `{title, content}` 与多语言包装 `{zh_cn:{...}}`。
+fn parse_post_content(body: &Json) -> (String, Vec<String>) {
+    let mut candidate = body;
+    if body.get("content").and_then(Json::as_array).is_none()
+        && let Some(entries) = body.as_object()
+        && let Some((_, value)) = entries
+            .iter()
+            .find(|(_, value)| value.get("content").and_then(Json::as_array).is_some())
+    {
+        candidate = value;
+    }
+    let mut text = json_string(candidate.get("title")).unwrap_or_default();
+    let mut images = Vec::new();
+    if let Some(paragraphs) = candidate.get("content").and_then(Json::as_array) {
+        let mut lines = Vec::new();
+        for paragraph in paragraphs {
+            let mut line = String::new();
+            if let Some(elements) = paragraph.as_array() {
+                for element in elements {
+                    let tag = element
+                        .get("tag")
+                        .and_then(Json::as_str)
+                        .unwrap_or_default();
+                    match tag {
+                        "text" | "a" | "code_block" => {
+                            if let Some(value) = element.get("text").and_then(Json::as_str) {
+                                line.push_str(value);
+                            }
+                        }
+                        "img" => {
+                            if let Some(key) = image_key_of(element)
+                                && images.len() < MAX_INBOUND_IMAGES + 1
+                            {
+                                images.push(key);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Some(value) = paragraph.as_str() {
+                line.push_str(value);
+            }
+            if !line.trim().is_empty() {
+                lines.push(line);
+            }
+        }
+        if !lines.is_empty() {
+            if !text.trim().is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&lines.join("\n"));
+        }
+    }
+    (text, images)
+}
+
+/// 会话历史里记录本轮用户输入：图片不写入历史，仅追加数量占位。
+fn history_user_text(prompt: &str, image_count: usize) -> String {
+    if image_count == 0 {
+        return prompt.to_string();
+    }
+    if prompt == IMAGE_ONLY_PROMPT {
+        format!("[用户发送了 {image_count} 张图片]")
+    } else {
+        format!("{prompt}\n[附带 {image_count} 张图片]")
+    }
+}
+
+/// 图片下载/识别失败的用户提示（不泄漏 token 或内部 URL）。
+fn image_error_text(error: &RestError) -> String {
+    match error {
+        RestError::TooLarge { .. } => format!(
+            "读取图片失败：单张图片不能超过 {} MiB",
+            MAX_INBOUND_IMAGE_BYTES / (1024 * 1024)
+        ),
+        RestError::Protocol(message) if message.contains("格式") => {
+            String::from("读取图片失败：图片格式不受支持（仅支持 PNG/JPEG/WEBP/GIF/BMP）")
+        }
+        RestError::Api { code, .. } => format!(
+            "读取图片失败：飞书接口拒绝（code={code}），请确认应用已开通 im:resource 与引用消息读取权限"
+        ),
+        _ => String::from("读取图片失败：飞书服务暂不可用或响应异常，请稍后重试"),
+    }
+}
+
+/// 图片处理失败的审计分类。
+fn image_error_kind(error: &RestError) -> &'static str {
+    match error {
+        RestError::TooLarge { .. } => "image_too_large",
+        RestError::Protocol(message) if message.contains("格式") => "image_unsupported",
+        RestError::Api { .. } => "image_api_denied",
+        _ => "image_download_failed",
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1244,10 +1703,12 @@ struct FeishuEvent {
     root_id: Option<String>,
     /// 回复场景的父消息 id。
     parent_id: Option<String>,
-    /// 消息类型（`text` 为 V1 支持）。
+    /// 消息类型（`text` / `image` / `post` 可处理）。
     message_type: String,
-    /// prompt 文本（已剥离 @ 占位符并 trim）。
+    /// prompt 文本（已剥离 @ 占位符并 trim；`post` 富文本从标签提取）。
     text: String,
+    /// 入站图片 image_key 列表（`image`/`post`；已校验字符集）。
+    images: Vec<String>,
     /// 命中的 @ 占位符（群聊触发判定）。
     mentions: Vec<String>,
     /// 发送者 id 列表（open_id/user_id/union_id；审计展示首个）。
@@ -1290,16 +1751,11 @@ impl FeishuEvent {
         let parent_id = json_optional_string(message.get("parent_id"));
         let message_time = json_optional_string(message.get("create_time"));
         let message_type = json_string(message.get("message_type")).unwrap_or_default();
-        let mut text = if message_type == "text" {
-            message
-                .get("content")
-                .and_then(|value| value.as_str())
-                .and_then(|raw| Json::parse(raw).ok())
-                .and_then(|body| json_string(body.get("text")))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let content_raw = message
+            .get("content")
+            .and_then(Json::as_str)
+            .unwrap_or_default();
+        let (mut text, images) = parse_message_content(&message_type, content_raw);
         let mut mentions = Vec::new();
         if let Some(items) = message.get("mentions").and_then(|value| value.as_array()) {
             for item in items {
@@ -1338,6 +1794,7 @@ impl FeishuEvent {
             parent_id,
             message_type,
             text: text.trim().to_string(),
+            images,
             mentions,
             sender_ids,
             sender,
@@ -1405,11 +1862,12 @@ impl FeishuEvent {
 /// 小命令层（§5.3）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
-    /// `/cancel`：置位该 chat 的在途取消令牌。
     Cancel,
-    /// `/status`：一行状态。
     Status,
+    Result,
+    Help,
     Task,
+    Remind,
     /// 未知 `/` 命令：回可用命令清单。
     Unknown,
 }
@@ -1421,7 +1879,10 @@ fn command_of(text: &str) -> Option<Command> {
     Some(match name {
         "cancel" => Command::Cancel,
         "status" => Command::Status,
+        "result" => Command::Result,
+        "help" => Command::Help,
         "task" => Command::Task,
+        "remind" => Command::Remind,
         _ => Command::Unknown,
     })
 }
@@ -1610,6 +2071,66 @@ impl HistoryStore {
     }
 }
 
+struct RunRequest {
+    chat_id: String,
+    message_id: String,
+    sender: String,
+}
+
+impl RunRequest {
+    fn matches(&self, event: &FeishuEvent, target: &str) -> bool {
+        self.chat_id == event.chat_id && self.message_id == target
+    }
+
+    fn owned_by(&self, event: &FeishuEvent) -> bool {
+        !self.sender.is_empty() && self.sender == event.sender
+    }
+}
+
+struct ActiveRun {
+    request: RunRequest,
+    started: Instant,
+    cancel: CancelToken,
+}
+
+struct RecentResult {
+    request: RunRequest,
+    session: String,
+    status: &'static str,
+    pages: Vec<String>,
+    delivered: Option<bool>,
+}
+
+#[derive(Default)]
+struct RunStore {
+    active: HashMap<String, ActiveRun>,
+    recent: VecDeque<RecentResult>,
+}
+
+impl RunStore {
+    fn find_active(&self, event: &FeishuEvent) -> Option<&ActiveRun> {
+        match event.parent_id.as_deref() {
+            Some(target) => self
+                .active
+                .values()
+                .find(|run| run.request.matches(event, target)),
+            None => self.active.get(&event.session_key()),
+        }
+    }
+
+    fn find_result(&self, event: &FeishuEvent) -> Option<&RecentResult> {
+        let target = event.parent_id.as_deref();
+        let session = event.session_key();
+        self.recent.iter().rev().find(|result| {
+            result.request.owned_by(event)
+                && match target {
+                    Some(target) => result.request.matches(event, target),
+                    None => result.session == session,
+                }
+        })
+    }
+}
+
 /// dispatch 线程状态（单消费者，无需给自有字段加锁）。
 struct Dispatcher<C: ChatClient + Clone + Send + 'static> {
     core: Arc<PromptCore<C>>,
@@ -1620,20 +2141,78 @@ struct Dispatcher<C: ChatClient + Clone + Send + 'static> {
     seen: DedupWindow,
     rates: HashMap<String, RateWindow>,
     denied_reply_at: HashMap<String, Instant>,
-    chat_runs: Arc<Mutex<HashMap<String, CancelToken>>>,
+    runs: Arc<Mutex<RunStore>>,
     active_runs: Arc<AtomicUsize>,
     history: Arc<Mutex<HistoryStore>>,
+    reminders: Option<Reminders>,
 }
 
 impl<C: ChatClient + Clone + Send + 'static> Dispatcher<C> {
-    /// 主循环：阻塞取完整事件，逐条处理，直到 IO 线程释放发送端。
+    /// 处理消息，开启提醒时也定时检查到期记录。
     fn run(mut self, rx: mpsc::Receiver<Vec<u8>>) {
-        while let Ok(payload) = rx.recv() {
-            if self.stop.load(Ordering::SeqCst) {
+        let mut next_tick = Instant::now();
+        while !self.stop.load(Ordering::SeqCst) {
+            if self.reminders.is_some() {
+                let now = Instant::now();
+                if now >= next_tick {
+                    next_tick = now + self.deliver_reminder();
+                }
+                match rx.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+                    Ok(payload) => self.handle_event(&payload),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else if let Ok(payload) = rx.recv() {
+                if !self.stop.load(Ordering::SeqCst) {
+                    self.handle_event(&payload);
+                }
+            } else {
                 break;
             }
-            self.handle_event(&payload);
         }
+    }
+
+    fn deliver_reminder(&mut self) -> Duration {
+        let tick = Duration::from_secs(1);
+        let Some(store) = self.reminders.as_mut() else {
+            return tick;
+        };
+        let Some(record) = store.due(feishu_reminders::now()) else {
+            return tick;
+        };
+        let authorized = self.options.allow_chats.contains(&record.chat)
+            || record
+                .senders
+                .iter()
+                .any(|id| self.options.allow_users.contains(id));
+        // Commit before sending to avoid sending the same reminder twice after a restart.
+        let state = if authorized { "attempted" } else { "denied" };
+        if let Err(error) = store.set_state(record.id, state) {
+            eprintln!(
+                "sekai-router: 无法保存飞书提醒 #{} 的状态：{error}",
+                record.id
+            );
+            return Duration::from_secs(30);
+        }
+        if authorized {
+            let state = if self
+                .rest
+                .send_text_with_retry(&record.chat, &record.notification(), false)
+                .is_ok()
+            {
+                "sent"
+            } else {
+                eprintln!("sekai-router: 飞书提醒 #{} 送达未确认", record.id);
+                "failed"
+            };
+            if let Err(error) = store.set_state(record.id, state) {
+                eprintln!(
+                    "sekai-router: 无法更新飞书提醒 #{} 的结果：{error}",
+                    record.id
+                );
+            }
+        }
+        tick
     }
 
     /// 单条事件回路（§5.1 → §5.2 / §5.3）。
@@ -1682,19 +2261,55 @@ impl<C: ChatClient + Clone + Send + 'static> Dispatcher<C> {
             );
             return;
         }
+        let image_message = matches!(event.message_type.as_str(), "image" | "post");
         if event.message_type != "text" {
-            let _ = self.notify(&event, NON_TEXT_TEXT);
+            if !(self.options.image_input && image_message) {
+                let hint = if image_message {
+                    IMAGE_DISABLED_TEXT
+                } else {
+                    NON_TEXT_TEXT
+                };
+                let _ = self.notify(&event, hint);
+                audit_line(
+                    &event.chat_id,
+                    &event.sender,
+                    "-",
+                    event.text.len(),
+                    "non_text",
+                    started,
+                );
+                return;
+            }
+            if event.message_type == "image" && event.images.is_empty() {
+                let _ = self.notify(&event, IMAGE_INVALID_TEXT);
+                audit_line(
+                    &event.chat_id,
+                    &event.sender,
+                    "-",
+                    event.text.len(),
+                    "invalid_image",
+                    started,
+                );
+                return;
+            }
+        }
+        if event.images.len() > MAX_INBOUND_IMAGES {
+            let _ = self.notify(&event, IMAGE_TOO_MANY_TEXT);
             audit_line(
                 &event.chat_id,
                 &event.sender,
                 "-",
                 event.text.len(),
-                "non_text",
+                "too_many_images",
                 started,
             );
             return;
         }
-        let prompt = event.text.trim();
+        let prompt = if event.text.trim().is_empty() && !event.images.is_empty() {
+            IMAGE_ONLY_PROMPT
+        } else {
+            event.text.trim()
+        };
         if prompt.is_empty() {
             let _ = self.notify(&event, USAGE_TEXT);
             audit_line(
@@ -1719,9 +2334,17 @@ impl<C: ChatClient + Clone + Send + 'static> Dispatcher<C> {
             );
             return;
         }
-        if let Some(command) = command_of(prompt) {
-            self.handle_command(&event, command, started);
-            return;
+        if event.images.is_empty() {
+            if let Some(command) = command_of(prompt) {
+                self.handle_command(&event, command, started);
+                return;
+            }
+            if event.explicit_p2p
+                && let Some(command) = feishu_reminders::natural_command(prompt)
+            {
+                self.handle_reminder(&event, &command, started);
+                return;
+            }
         }
         self.spawn_run(&event, prompt.to_string(), started);
     }
@@ -1743,33 +2366,28 @@ impl<C: ChatClient + Clone + Send + 'static> Dispatcher<C> {
         self.rest.send_text(&event.chat_id, text).is_ok()
     }
 
+    fn reply(&self, event: &FeishuEvent, text: &str) -> bool {
+        self.rest.reply_text(&event.message_id, text).is_ok()
+    }
+
     /// 执行 `/` 命令（不进 LLM）。
     fn handle_command(&mut self, event: &FeishuEvent, command: Command, started: Instant) {
         let (name, ok) = match command {
             Command::Cancel => {
-                let cancelled = {
-                    let map = self.chat_runs.lock().unwrap_or_else(|p| p.into_inner());
-                    match map.get(&event.chat_id) {
-                        Some(token) => {
-                            token.cancel();
-                            true
-                        }
-                        None => false,
-                    }
-                };
-                let text = if cancelled {
-                    CANCEL_OK_TEXT
-                } else {
-                    CANCEL_IDLE_TEXT
-                };
-                ("cancel", self.notify(event, text))
+                let text = self.cancel_text(event);
+                ("cancel", self.reply(event, text))
             }
             Command::Status => {
-                let text = self.status_text(&event.chat_id);
-                ("status", self.notify(event, &text))
+                let text = self.status_text(event);
+                ("status", self.reply(event, &text))
+            }
+            Command::Result => {
+                let text = self.result_text(event);
+                ("result", self.reply(event, &text))
             }
             Command::Task => return self.handle_task_command(event, started),
-            Command::Unknown => ("-", self.notify(event, COMMANDS_TEXT)),
+            Command::Remind => return self.handle_reminder(event, &event.text, started),
+            Command::Help | Command::Unknown => ("help", self.reply(event, &self.help_text(event))),
         };
         audit_line(
             &event.chat_id,
@@ -1779,6 +2397,46 @@ impl<C: ChatClient + Clone + Send + 'static> Dispatcher<C> {
             if ok { "ok" } else { "reply_failed" },
             started,
         );
+    }
+
+    fn handle_reminder(&mut self, event: &FeishuEvent, command: &str, started: Instant) {
+        let text = self
+            .reminder_command(event, command)
+            .unwrap_or_else(str::to_owned);
+        let ok = self.reply(event, &truncate_text(&text, MAX_REPLY_BYTES));
+        audit_line(
+            &event.chat_id,
+            &event.sender,
+            "remind",
+            event.text.len(),
+            if ok { "ok" } else { "reply_failed" },
+            started,
+        );
+    }
+
+    fn reminder_command(
+        &mut self,
+        event: &FeishuEvent,
+        command: &str,
+    ) -> Result<String, &'static str> {
+        if !event.explicit_p2p
+            || event.app_id.as_deref() != Some(self.options.app_id.as_str())
+            || event.sender_type.as_deref() != Some("user")
+            || event.sender_open_id.is_none()
+        {
+            return Err("请在机器人私聊里设置或查看个人提醒");
+        }
+        let store = self
+            .reminders
+            .as_mut()
+            .ok_or("私聊提醒尚未启用，请联系 Router 管理员")?;
+        store.command(
+            &event.chat_id,
+            &event.sender_ids,
+            &event.message_id,
+            command,
+            feishu_reminders::now(),
+        )
     }
 
     /// `/task` enters neither the Agent nor the conversation history.
@@ -1893,9 +2551,90 @@ impl<C: ChatClient + Clone + Send + 'static> Dispatcher<C> {
         }
     }
 
-    /// `/status` 一行状态：链路类型与连接态、在线 Worker（前 5）、本会话
-    /// 是否在途、全局运行数/4（§5.3）。
-    fn status_text(&self, chat_id: &str) -> String {
+    fn help_text(&self, event: &FeishuEvent) -> String {
+        let mut text = String::from(
+            "直接发送请求，例如「查一下项目日历」或「找明天下午 45 分钟的空档」。\n回复原请求并发送 /status 查看状态，/cancel 取消自己发起的任务，/result 取回最近结果。",
+        );
+        if event.explicit_p2p && self.reminders.is_some() {
+            text.push_str(
+                "\n可以发送「10 分钟后提醒我准备评审」，或用 /remind 查看改期和取消方法。",
+            );
+        }
+        if event.task_admin(&self.options) {
+            text.push_str("\n发送 /task list 查看 Task 授权。");
+        }
+        text
+    }
+
+    fn cancel_text(&self, event: &FeishuEvent) -> &'static str {
+        if event.chat_type == "group" && event.thread_id.is_none() && event.parent_id.is_none() {
+            return "请回复你发起的原请求并发送 /cancel。";
+        }
+        let runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        match runs.find_active(event) {
+            Some(run) if run.request.owned_by(event) => {
+                run.cancel.cancel();
+                CANCEL_OK_TEXT
+            }
+            Some(_) => "只有任务发起人可以取消。",
+            None if runs.find_result(event).is_some() => {
+                "任务已结束。可回复原请求发送 /result 查看结果。"
+            }
+            None => CANCEL_IDLE_TEXT,
+        }
+    }
+
+    fn result_text(&self, event: &FeishuEvent) -> String {
+        let mut args = event.text.split_whitespace().skip(1);
+        let page = match args.next() {
+            None => 1,
+            Some(number) => match number.parse::<usize>() {
+                Ok(page) if page > 0 && args.next().is_none() => page,
+                _ => return String::from("用法：回复原请求发送 /result 或 /result 2。"),
+            },
+        };
+        let runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        if runs
+            .find_active(event)
+            .is_some_and(|run| run.request.owned_by(event))
+        {
+            return String::from("任务还在处理，可发送 /status 查看状态。");
+        }
+        match runs.find_result(event) {
+            Some(result) => result_page(&result.pages, page),
+            None => String::from("没有找到可取回的结果。请回复你发起的原请求后再试。"),
+        }
+    }
+
+    fn status_text(&self, event: &FeishuEvent) -> String {
+        {
+            let runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(run) = runs.find_active(event) {
+                let status = if run.cancel.is_cancelled() {
+                    "正在取消"
+                } else {
+                    "正在处理"
+                };
+                return format!(
+                    "任务{status}，已等待 {} 秒。",
+                    run.started.elapsed().as_secs()
+                );
+            }
+            if let Some(result) = runs.find_result(event) {
+                let delivery = match result.delivered {
+                    Some(false) => "。回复发送失败",
+                    None => "。正在发送回复",
+                    Some(true) => "",
+                };
+                return format!(
+                    "任务{}{}。可发送 /result 取回结果。",
+                    result.status, delivery
+                );
+            }
+            if event.parent_id.is_some() {
+                return String::from("这条消息没有在处理或可查询的任务。");
+            }
+        }
         let workers = {
             let mut gateway = self.gateway.lock().unwrap_or_else(|p| p.into_inner());
             gateway.list_workers()
@@ -1921,52 +2660,51 @@ impl<C: ChatClient + Clone + Send + 'static> Dispatcher<C> {
                 format!("{} 个（{}）", online.len(), shown.join(", "))
             }
         };
-        let running = self
-            .chat_runs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(chat_id);
         format!(
-            "链路：{}（已连接）；在线 Worker：{}；本会话：{}；全局运行：{}/{}",
+            "本会话：空闲\n链路：{}（已连接）\n在线 Worker：{}\n飞书任务：{} 条处理中或待发送（执行并发上限 {}）",
             self.options.link.as_str(),
             worker_text,
-            if running { "运行中" } else { "空闲" },
             self.active_runs.load(Ordering::SeqCst),
             MAX_CONCURRENT_PROMPT_RUNS
         )
     }
 
-    /// per-chat 串行（深度 1）地启动一次运行（§5.4）。
+    /// 每个私聊、普通群聊和群话题各自串行运行。
     fn spawn_run(&mut self, event: &FeishuEvent, prompt: String, started: Instant) {
         let len = prompt.len();
+        let session_key = event.session_key();
+        let cancel = CancelToken::new();
         {
-            let map = self.chat_runs.lock().unwrap_or_else(|p| p.into_inner());
-            if map.contains_key(&event.chat_id) {
-                drop(map);
-                let _ = self.notify(event, BUSY_CHAT_TEXT);
+            let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+            if runs.active.contains_key(&session_key) {
+                drop(runs);
+                let _ = self.reply(event, BUSY_CHAT_TEXT);
                 audit_line(&event.chat_id, &event.sender, "-", len, "busy", started);
                 return;
             }
-        }
-        let cancel = CancelToken::new();
-        {
-            let mut map = self.chat_runs.lock().unwrap_or_else(|p| p.into_inner());
-            map.insert(event.chat_id.clone(), cancel.clone());
+            runs.active.insert(
+                session_key.clone(),
+                ActiveRun {
+                    request: RunRequest {
+                        chat_id: event.chat_id.clone(),
+                        message_id: event.message_id.clone(),
+                        sender: event.sender.clone(),
+                    },
+                    started,
+                    cancel: cancel.clone(),
+                },
+            );
         }
         self.active_runs.fetch_add(1, Ordering::SeqCst);
-        if self.options.ack {
-            let _ = self.rest.send_text(&event.chat_id, ACK_TEXT);
-        }
         // 快照历史 + 会话元数据：快照发生在记录本轮之前，当前消息不会重复
         // 出现在历史里。历史只在内存中，互斥锁保护跨运行线程的读写。
-        let session_key = event.session_key();
         let context = {
             let mut history = self.history.lock().unwrap_or_else(|p| p.into_inner());
             event.conversation_context(history.snapshot(&session_key, self.options.context_turns))
         };
         let core = Arc::clone(&self.core);
         let rest = Arc::clone(&self.rest);
-        let chat_runs = Arc::clone(&self.chat_runs);
+        let runs = Arc::clone(&self.runs);
         let active = Arc::clone(&self.active_runs);
         let history = Arc::clone(&self.history);
         let context_turns = self.options.context_turns;
@@ -1974,38 +2712,214 @@ impl<C: ChatClient + Clone + Send + 'static> Dispatcher<C> {
         let chat = event.chat_id.clone();
         let sender = event.sender.clone();
         let message_id = event.message_id.clone();
+        let show_progress = self.options.ack;
+        let run_session = session_key.clone();
+        let image_config = self.options.image.clone();
+        let image_input = self.options.image_input;
+        let image_keys = event.images.clone();
+        let parent_id = event.parent_id.clone();
         let spawned = thread::Builder::new()
             .name(String::from("sekai-feishu-run"))
             .spawn(move || {
-                let task_started = Instant::now();
-                let tools = Arc::new(crate::feishu_api::FeishuTools::new(rest.clone()));
-                let result = core.run_feishu_prompt(&prompt, max_steps, cancel, context, tools);
+                let (finished, wait_for_finish) = mpsc::channel::<()>();
+                let progress = if show_progress {
+                    let rest = Arc::clone(&rest);
+                    let message_id = message_id.clone();
+                    let cancel = cancel.clone();
+                    thread::Builder::new()
+                        .name(String::from("sekai-feishu-progress"))
+                        .spawn(move || {
+                            if wait_for_finish.recv_timeout(PROGRESS_DELAY)
+                                == Err(mpsc::RecvTimeoutError::Timeout)
+                                && !cancel.is_cancelled()
+                            {
+                                rest.reply_progress(&message_id);
+                            }
+                        })
+                        .ok()
+                } else {
+                    None
+                };
+                let mut image_error: Option<(String, &'static str)> = None;
+                let mut downloaded: Vec<MessageImage> = Vec::new();
+                if image_input {
+                    let mut refs: Vec<(String, String)> = image_keys
+                        .iter()
+                        .map(|key| (message_id.clone(), key.clone()))
+                        .collect();
+                    if refs.len() < MAX_INBOUND_IMAGES
+                        && let Some(parent_id) = &parent_id
+                        && let Ok(parent) = rest.get_message(parent_id)
+                    {
+                        let (_, parent_images) =
+                            parse_message_content(&parent.msg_type, &parent.content);
+                        for key in parent_images {
+                            if refs.len() >= MAX_INBOUND_IMAGES {
+                                break;
+                            }
+                            if !refs.iter().any(|(_, existing)| existing == &key) {
+                                refs.push((parent_id.clone(), key));
+                            }
+                        }
+                    }
+                    if refs.len() > MAX_INBOUND_IMAGES {
+                        image_error = Some((String::from(IMAGE_TOO_MANY_TEXT), "too_many_images"));
+                    } else {
+                        let mut total_bytes = 0usize;
+                        for (source_message_id, image_key) in &refs {
+                            match rest.download_image(source_message_id, image_key) {
+                                Ok(image) => {
+                                    total_bytes = total_bytes.saturating_add(image.bytes.len());
+                                    if total_bytes > MAX_INBOUND_TOTAL_BYTES {
+                                        image_error = Some((
+                                            String::from(
+                                                "读取图片失败：图片总大小超过 16 MiB 上限",
+                                            ),
+                                            "image_too_large",
+                                        ));
+                                        break;
+                                    }
+                                    downloaded.push(image);
+                                }
+                                Err(error) => {
+                                    image_error =
+                                        Some((image_error_text(&error), image_error_kind(&error)));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((text, kind)) = image_error {
+                    drop(finished);
+                    if let Some(progress) = progress {
+                        let _ = progress.join();
+                    }
+                    let delivered = rest.reply_text(&message_id, &text).is_ok();
+                    {
+                        let mut runs = runs.lock().unwrap_or_else(|p| p.into_inner());
+                        let run = runs
+                            .active
+                            .remove(&run_session)
+                            .expect("run registered before spawn");
+                        if runs.recent.len() >= RECENT_RESULTS {
+                            runs.recent.pop_front();
+                        }
+                        runs.recent.push_back(RecentResult {
+                            request: run.request,
+                            session: run_session,
+                            status: "执行失败",
+                            pages: vec![text],
+                            delivered: Some(delivered),
+                        });
+                    }
+                    let outcome = format!("image_error:{kind}");
+                    audit_line_media(&chat, &sender, len, &outcome, 0, 0, started);
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+                let image_count = downloaded.len();
+                let tools = Arc::new(match &image_config {
+                    Some(config) => crate::feishu_api::FeishuTools::with_images(
+                        rest.clone(),
+                        Arc::new(ImageClient::new(config.clone())),
+                    ),
+                    None => crate::feishu_api::FeishuTools::new(rest.clone()),
+                });
+                let result = core.run_feishu_prompt_with_images(
+                    &prompt,
+                    max_steps,
+                    cancel,
+                    context,
+                    Arc::clone(&tools),
+                    downloaded,
+                );
+                drop(finished);
+                let images = tools.take_images();
+                let status = match &result {
+                    Ok(result) if result.status != "completed" => "已停止",
+                    Ok(_) => "已完成",
+                    Err(error) if was_cancelled(error) => "已取消",
+                    Err(_) => "执行失败",
+                };
                 let record_turn = result.is_ok();
-                let (text, outcome_label) = reply_for(result);
-                let text = truncate_reply(&text);
+                let (mut text, outcome_label) = reply_for(result);
+                if !images.is_empty() && text == "（无输出）" {
+                    text = String::from("已生成并发送图片。");
+                }
+                let pages = result_pages(text);
+                let text = result_page(&pages, 1);
                 // 先记录本轮再回复：保证同一会话的下一条消息一定看到上一轮
                 // 上下文（回复失败时该轮保留，见 docs/sekai-feishu.md §5.5）。
                 if record_turn {
+                    let history_prompt = history_user_text(&prompt, image_count);
                     let mut store = history.lock().unwrap_or_else(|p| p.into_inner());
-                    store.record(&session_key, &prompt, &text, context_turns);
+                    store.record(&run_session, &history_prompt, &text, context_turns);
                 }
-                let outcome_label = if rest.reply_text(&message_id, &text).is_ok() {
-                    outcome_label
+                {
+                    let mut runs = runs.lock().unwrap_or_else(|p| p.into_inner());
+                    let run = runs
+                        .active
+                        .remove(&run_session)
+                        .expect("run registered before spawn");
+                    if runs.recent.len() >= RECENT_RESULTS {
+                        runs.recent.pop_front();
+                    }
+                    runs.recent.push_back(RecentResult {
+                        request: run.request,
+                        session: run_session,
+                        status,
+                        pages,
+                        delivered: None,
+                    });
+                }
+                if let Some(progress) = progress {
+                    let _ = progress.join();
+                }
+                // 先上传并回复图片消息，再回复文本答案；图片失败不影响文本回复。
+                let mut images_sent = 0usize;
+                let mut images_failed = 0usize;
+                for image in &images {
+                    let sent = rest
+                        .upload_image(image)
+                        .and_then(|image_key| rest.reply_image(&message_id, &image_key));
+                    if sent.is_ok() {
+                        images_sent += 1;
+                    } else {
+                        images_failed += 1;
+                    }
+                }
+                let delivered = rest.reply_text(&message_id, &text).is_ok();
+                {
+                    let mut runs = runs.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(result) = runs.recent.iter_mut().rev().find(|result| {
+                        result.request.chat_id == chat && result.request.message_id == message_id
+                    }) {
+                        result.delivered = Some(delivered);
+                    }
+                }
+                let outcome = if delivered {
+                    &outcome_label
                 } else {
-                    String::from("reply_failed")
+                    "reply_failed"
                 };
-                audit_line(&chat, &sender, "-", len, &outcome_label, task_started);
-                let mut map = chat_runs.lock().unwrap_or_else(|p| p.into_inner());
-                map.remove(&chat);
-                drop(map);
+                audit_line_media(
+                    &chat,
+                    &sender,
+                    len,
+                    outcome,
+                    images_sent,
+                    images_failed,
+                    started,
+                );
                 active.fetch_sub(1, Ordering::SeqCst);
             });
         if spawned.is_err() {
-            let mut map = self.chat_runs.lock().unwrap_or_else(|p| p.into_inner());
-            map.remove(&event.chat_id);
-            drop(map);
+            let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+            runs.active.remove(&session_key);
+            drop(runs);
             self.active_runs.fetch_sub(1, Ordering::SeqCst);
-            let _ = self.notify(event, SPAWN_FAILED_TEXT);
+            let _ = self.reply(event, SPAWN_FAILED_TEXT);
             audit_line(
                 &event.chat_id,
                 &event.sender,
@@ -2056,6 +2970,26 @@ fn audit_line(chat: &str, sender: &str, cmd: &str, len: usize, outcome: &str, st
     );
 }
 
+fn was_cancelled(error: &PromptRunError) -> bool {
+    error.code == CODE_AGENT_ERROR && error.message.contains("cancelled")
+}
+
+/// 运行线程审计行：在通用字段后追加图片发送计数（不记录 prompt/图片内容）。
+fn audit_line_media(
+    chat: &str,
+    sender: &str,
+    len: usize,
+    outcome: &str,
+    images_sent: usize,
+    images_failed: usize,
+    started: Instant,
+) {
+    eprintln!(
+        "sekai-router: feishu chat={chat} sender={sender} cmd=- len={len} outcome={outcome} images_sent={images_sent} images_failed={images_failed} ms={}",
+        started.elapsed().as_millis()
+    );
+}
+
 /// run_prompt 结果 → （回复文本, 审计 outcome）（§5.2 映射表）。
 fn reply_for(result: Result<PromptRunResult, PromptRunError>) -> (String, String) {
     match result {
@@ -2085,11 +3019,14 @@ fn reply_for(result: Result<PromptRunResult, PromptRunError>) -> (String, String
         }
         Err(error) => {
             let text = match error.code.as_str() {
-                CODE_LLM_UNAVAILABLE => String::from("LLM 未配置：需要 DEEPSEEK_API_KEY"),
-                CODE_NOT_LINKED => String::from("Worker 链路未建立"),
-                CODE_NO_WORKERS => String::from("暂无 Worker 在线，请稍后再试"),
-                CODE_BUSY => String::from("系统繁忙，请稍后再试"),
-                CODE_AGENT_ERROR if error.message.contains("cancelled") => String::from("已取消"),
+                CODE_LLM_UNAVAILABLE => {
+                    String::from("机器人暂时无法调用模型。请联系管理员检查 LLM 配置后重试。")
+                }
+                CODE_NOT_LINKED | CODE_NO_WORKERS => {
+                    String::from("执行所需的设备暂未连接。请等设备上线后重试。")
+                }
+                CODE_BUSY => String::from("机器人正在处理其他任务。本次任务未执行，请稍后重发。"),
+                CODE_AGENT_ERROR if was_cancelled(&error) => String::from("已取消"),
                 _ => format!("执行失败：{}", error.message),
             };
             let outcome = if error.code == CODE_BUSY {
@@ -2102,9 +3039,41 @@ fn reply_for(result: Result<PromptRunResult, PromptRunError>) -> (String, String
     }
 }
 
-/// 回复截断：超过 [`MAX_REPLY_BYTES`] 时按 UTF-8 字符边界截断并加标记。
-fn truncate_reply(text: &str) -> String {
-    truncate_text(text, MAX_REPLY_BYTES)
+fn result_pages(text: String) -> Vec<String> {
+    if text.len() <= MAX_REPLY_BYTES {
+        return vec![text];
+    }
+    let mut pages = Vec::new();
+    let mut rest = text.as_str();
+    while rest.len() > RESULT_PAGE_BYTES {
+        let mut end = RESULT_PAGE_BYTES;
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (page, remaining) = rest.split_at(end);
+        pages.push(page.to_owned());
+        rest = remaining;
+    }
+    pages.push(rest.to_owned());
+    pages
+}
+
+fn result_page(pages: &[String], page: usize) -> String {
+    let total = pages.len();
+    let Some(text) = pages.get(page - 1) else {
+        return format!("结果共有 {total} 页。请回复原请求发送 /result 和相应页码。");
+    };
+    if total == 1 {
+        return text.clone();
+    }
+    let mut reply = format!("结果第 {page}/{total} 页\n\n{text}");
+    if page < total {
+        reply.push_str(&format!(
+            "\n\n回复原请求并发送 /result {} 查看下一页。",
+            page + 1
+        ));
+    }
+    reply
 }
 
 /// 按 UTF-8 字符边界截断到 `max` 字节；超限追加 `\n[[truncated]]`。
@@ -2113,14 +3082,15 @@ fn truncate_text(text: &str, max: usize) -> String {
         return text.to_string();
     }
     let mut end = 0;
+    const MARKER: &str = "\n[[truncated]]";
     for (index, character) in text.char_indices() {
         let next = index + character.len_utf8();
-        if next > max {
+        if next > max.saturating_sub(MARKER.len()) {
             break;
         }
         end = next;
     }
-    format!("{}\n[[truncated]]", &text[..end])
+    format!("{}{MARKER}", &text[..end])
 }
 
 /// 从 JSON 对象取字符串字段（None/非字符串都视为缺失）。
@@ -2151,17 +3121,29 @@ mod tests {
             allow_users: Vec::new(),
             allow_chats: Vec::new(),
             task_admin: None,
+            reminder_file: None,
             ack: true,
             max_steps: None,
             context_turns: 8,
+            image_input: false,
             link: LinkMode::Tcp,
             http_timeout: Duration::from_secs(10),
+            image: None,
         }
     }
 
     /// 一条真实的 `im.message.receive_v1` 事件（字段形状见 §3.3）。
     fn event_json(chat_type: &str, message_type: &str, text: &str, mentions: &str) -> Vec<u8> {
         let content = Json::object(vec![("text", Json::string(text))]).to_compact_string();
+        event_with_content(chat_type, message_type, &content, mentions)
+    }
+
+    fn event_with_content(
+        chat_type: &str,
+        message_type: &str,
+        content: &str,
+        mentions: &str,
+    ) -> Vec<u8> {
         let payload = format!(
             r#"{{"schema":"2.0","header":{{"event_id":"ev-1","event_type":"im.message.receive_v1","create_time":"1700000000000","token":"t","app_id":"cli_x","tenant_key":"tk"}},"event":{{"sender":{{"sender_id":{{"union_id":"on_1","user_id":"u_1","open_id":"ou_1"}},"sender_type":"user","tenant_key":"tk"}},"message":{{"message_id":"om_1","root_id":"","parent_id":"","create_time":"1700000000000","chat_id":"oc_1","chat_type":"{chat_type}","message_type":"{message_type}","content":{},"mentions":{mentions}}}}}}}"#,
             Json::string(content)
@@ -2429,6 +3411,48 @@ mod tests {
         let event = FeishuEvent::parse(&payload).unwrap();
         assert_eq!(event.message_type, "image");
         assert!(event.text.is_empty());
+        assert!(event.images.is_empty());
+    }
+
+    #[test]
+    fn event_parse_image_and_post_content() {
+        let payload = event_with_content("p2p", "image", r#"{"image_key":"img_v2_abc-1"}"#, "[]");
+        let event = FeishuEvent::parse(&payload).unwrap();
+        assert_eq!(event.message_type, "image");
+        assert_eq!(event.images, vec![String::from("img_v2_abc-1")]);
+        assert!(event.text.is_empty());
+
+        // 非法 image_key（含路径分隔符/空白）被丢弃。
+        let payload = event_with_content("p2p", "image", r#"{"image_key":"../secret"}"#, "[]");
+        assert!(FeishuEvent::parse(&payload).unwrap().images.is_empty());
+
+        // post 根形态：标题 + 段落文本 + 图片，忽略未知 tag。
+        let post = r#"{"title":"标题","content":[[{"tag":"text","text":"看看这张图"},{"tag":"img","image_key":"img_1"}],[{"tag":"at","user_id":"ou_1"},{"tag":"img","image_key":"img_2"}]]}"#;
+        let payload = event_with_content("p2p", "post", post, "[]");
+        let event = FeishuEvent::parse(&payload).unwrap();
+        assert_eq!(event.text, "标题\n看看这张图");
+        assert_eq!(event.images, vec!["img_1", "img_2"]);
+
+        // 多语言包装形态。
+        let post = r#"{"zh_cn":{"title":"","content":[[{"tag":"text","text":"图中文字"}]]}}"#;
+        let (text, images) = parse_message_content("post", post);
+        assert_eq!(text, "图中文字");
+        assert!(images.is_empty());
+
+        // 超过上限的多图保留到上限+1供分流层识别拒绝。
+        let images_json = (0..6)
+            .map(|index| format!(r#"[{{"tag":"img","image_key":"img_{index}"}}]"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let post = format!(r#"{{"content":[{images_json}]}}"#);
+        let (_, images) = parse_message_content("post", &post);
+        assert_eq!(images.len(), MAX_INBOUND_IMAGES + 1);
+
+        assert_eq!(
+            history_user_text(IMAGE_ONLY_PROMPT, 2),
+            "[用户发送了 2 张图片]"
+        );
+        assert_eq!(history_user_text("看看图", 1), "看看图\n[附带 1 张图片]");
     }
 
     #[test]
@@ -2607,13 +3631,16 @@ mod tests {
         let busy = PromptRunError::new(CODE_BUSY, "已有 4 个 prompt 在运行");
         assert_eq!(
             reply_for(Err(busy)),
-            (String::from("系统繁忙，请稍后再试"), String::from("busy"))
+            (
+                String::from("机器人正在处理其他任务。本次任务未执行，请稍后重发。"),
+                String::from("busy")
+            )
         );
 
         let llm = PromptRunError::new(CODE_LLM_UNAVAILABLE, "未配置 LLM");
         assert_eq!(
             reply_for(Err(llm)).0,
-            String::from("LLM 未配置：需要 DEEPSEEK_API_KEY")
+            String::from("机器人暂时无法调用模型。请联系管理员检查 LLM 配置后重试。")
         );
 
         let cancelled = PromptRunError::new(CODE_AGENT_ERROR, "cancelled: 用户已取消当前目标");
@@ -2629,28 +3656,18 @@ mod tests {
     }
 
     #[test]
-    fn truncation_respects_char_boundary() {
-        // 短文本原样返回。
-        assert_eq!(truncate_reply("short"), "short");
-
-        // 刚好 4000 字节（ASCII）：不截断。
+    fn result_pagination_preserves_text_and_fits_reply_limit() {
+        assert_eq!(result_page(&result_pages("short".into()), 1), "short");
         let exact = "a".repeat(MAX_REPLY_BYTES);
-        assert_eq!(truncate_reply(&exact), exact);
-
-        // 4001 字节 ASCII：截到 4000 + 标记。
-        let long = "a".repeat(MAX_REPLY_BYTES + 1);
-        let cut = truncate_reply(&long);
-        assert!(cut.ends_with("\n[[truncated]]"), "{cut}");
-        assert_eq!(cut.len(), MAX_REPLY_BYTES + "\n[[truncated]]".len());
-
-        // 多字节字符：不切开 UTF-8（“汉”3 字节，4000 不是 3 的倍数）。
-        let han = "汉".repeat(1400); // 4200 字节
-        let cut = truncate_reply(&han);
-        let body = cut.trim_end_matches("\n[[truncated]]");
-        assert!(body.is_char_boundary(body.len()));
-        assert!(body.len() <= MAX_REPLY_BYTES);
-        assert_eq!(body.len() % 3, 0);
-        assert!(body.chars().all(|c| c == '汉'));
+        assert_eq!(result_page(&result_pages(exact.clone()), 1), exact);
+        let text = "汉".repeat(2700);
+        let pages = result_pages(text.clone());
+        assert_eq!(pages.concat(), text);
+        assert_eq!(pages.len(), 3);
+        for page in 1..=pages.len() {
+            assert!(result_page(&pages, page).len() <= MAX_REPLY_BYTES);
+        }
+        assert!(result_page(&pages, 1).contains("/result 2"));
     }
 
     #[test]
@@ -2713,6 +3730,7 @@ mod rest_tests {
 
     enum Response {
         Json(u16, String),
+        Binary(u16, Vec<u8>),
         Disconnect,
     }
 
@@ -2792,8 +3810,15 @@ mod rest_tests {
                         body: bytes[header_end..header_end + content_length].to_vec(),
                     };
                     recorded.lock().unwrap().push(request.clone());
-                    if let Response::Json(status, body) = handler(&request) {
-                        write!(stream, "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    match handler(&request) {
+                        Response::Json(status, body) => {
+                            write!(stream, "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                        }
+                        Response::Binary(status, body) => {
+                            write!(stream, "HTTP/1.1 {status} Mock\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                            stream.write_all(&body).unwrap();
+                        }
+                        Response::Disconnect => {}
                     }
                 }
             });
@@ -3204,5 +4229,178 @@ mod rest_tests {
         assert!(!error.contains(SECRET));
         assert!(!error.contains(&server.domain));
         assert!(error.contains("网络错误"));
+    }
+
+    #[test]
+    fn download_image_and_get_message_requests_and_errors() {
+        let png = b"\x89PNG\r\n\x1a\nhello".to_vec();
+        let expected = png.clone();
+        let server = Server::new(move |request| {
+            if request.path == TOKEN_PATH {
+                return token_response("dl-token", 7200);
+            }
+            if request.path == "/open-apis/im/v1/messages/om_1/resources/img_key_1?type=image" {
+                assert_eq!(request.method, "GET");
+                assert!(
+                    request
+                        .headers
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer dl-token")
+                );
+                Response::Binary(200, png.clone())
+            } else if request.path == "/open-apis/im/v1/messages/om_2/resources/img_bad?type=image"
+            {
+                Response::Binary(200, b"not-an-image".to_vec())
+            } else if request.path
+                == "/open-apis/im/v1/messages/om_3/resources/img_denied?type=image"
+            {
+                response(403, r#"{"code":99991672,"msg":"no permission"}"#)
+            } else if request.path == "/open-apis/im/v1/messages/om_parent" {
+                response(
+                    200,
+                    r#"{"code":0,"data":{"items":[{"msg_type":"image","body":{"content":"{\"image_key\":\"img_parent\"}"}}]}}"#,
+                )
+            } else {
+                response(404, r#"{"code":404,"msg":"not found"}"#)
+            }
+        });
+        let client = server.client();
+        let image = client.download_image("om_1", "img_key_1").unwrap();
+        assert_eq!(image.mime, "image/png");
+        assert_eq!(image.bytes, expected);
+
+        let error = client.download_image("om_2", "img_bad").unwrap_err();
+        assert!(image_error_text(&error).contains("格式不受支持"));
+        assert_eq!(image_error_kind(&error), "image_unsupported");
+
+        let error = client.download_image("om_3", "img_denied").unwrap_err();
+        assert!(matches!(error, RestError::Api { code: 99991672, .. }));
+        assert!(image_error_text(&error).contains("99991672"));
+        assert_eq!(image_error_kind(&error), "image_api_denied");
+
+        // 非法路径段在校验阶段直接拒绝，不发起请求。
+        let before = server.requests.lock().unwrap().len();
+        assert!(client.download_image("om_1", "img/key").is_err());
+        assert_eq!(server.requests.lock().unwrap().len(), before);
+
+        let quoted = client.get_message("om_parent").unwrap();
+        assert_eq!(quoted.msg_type, "image");
+        let (_, images) = parse_message_content(&quoted.msg_type, &quoted.content);
+        assert_eq!(images, vec![String::from("img_parent")]);
+    }
+
+    #[test]
+    fn download_image_rejects_oversized_payload() {
+        let huge = vec![0u8; MAX_INBOUND_IMAGE_BYTES + 1];
+        let server = Server::new(move |request| {
+            if request.path == TOKEN_PATH {
+                token_response("dl-token", 7200)
+            } else {
+                Response::Binary(200, huge.clone())
+            }
+        });
+        let error = server
+            .client()
+            .download_image("om_1", "img_huge")
+            .unwrap_err();
+        assert!(matches!(error, RestError::TooLarge { .. }), "{error}");
+        assert!(image_error_text(&error).contains("10 MiB"));
+        assert_eq!(image_error_kind(&error), "image_too_large");
+    }
+
+    fn test_image() -> GeneratedImage {
+        GeneratedImage {
+            bytes: b"\x89PNG\r\n\x1a\nhello-image".to_vec(),
+            format: crate::image_gen::ImageFormat::Png,
+        }
+    }
+
+    #[test]
+    fn image_content_and_multipart_are_well_formed() {
+        assert_eq!(image_content("img_\"x\""), r#"{"image_key":"img_\"x\""}"#);
+        let image = test_image();
+        let body = multipart_image_body("BOUNDARY", &image);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.starts_with("--BOUNDARY\r\n"));
+        assert!(
+            text.contains("Content-Disposition: form-data; name=\"image_type\"\r\n\r\nmessage\r\n")
+        );
+        assert!(text.contains("Content-Disposition: form-data; name=\"image\"; filename=\"image.png\"\r\nContent-Type: image/png\r\n\r\n"));
+        assert!(
+            body.windows(image.bytes.len())
+                .any(|w| w == image.bytes.as_slice())
+        );
+        assert!(text.ends_with("\r\n--BOUNDARY--\r\n"));
+        let boundary = upload_boundary(&image);
+        assert!(
+            !image
+                .bytes
+                .windows(boundary.len())
+                .any(|w| w == boundary.as_bytes())
+        );
+    }
+
+    #[test]
+    fn image_upload_and_reply_request_shapes() {
+        let server = Server::new(|request| {
+            if request.path == TOKEN_PATH {
+                return token_response("img-token", 7200);
+            }
+            if request.path == "/open-apis/im/v1/images" {
+                return response(200, r#"{"code":0,"data":{"image_key":"img_test_1"}}"#);
+            }
+            if request.path == "/open-apis/im/v1/messages/om_1/reply" {
+                return response(200, r#"{"code":0,"data":{}}"#);
+            }
+            response(200, r#"{"code":0}"#)
+        });
+        let client = server.client();
+        let image = test_image();
+        assert_eq!(client.upload_image(&image).unwrap(), "img_test_1");
+        client.reply_image("om_1", "img_test_1").unwrap();
+        let requests = server.requests.lock().unwrap();
+        let upload = requests
+            .iter()
+            .find(|request| request.path == "/open-apis/im/v1/images")
+            .expect("upload request");
+        assert_eq!(upload.method, "POST");
+        assert!(upload.headers.contains("Authorization: Bearer img-token"));
+        let content_type = upload
+            .headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-type")
+                    .then(|| value.trim().to_string())
+            })
+            .expect("content-type");
+        let boundary = content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .expect("multipart boundary");
+        assert_eq!(upload.body, multipart_image_body(boundary, &image));
+        let reply = requests
+            .iter()
+            .find(|request| request.path == "/open-apis/im/v1/messages/om_1/reply")
+            .expect("reply request");
+        let body = Json::parse(std::str::from_utf8(&reply.body).unwrap()).unwrap();
+        assert_eq!(body.get("msg_type").and_then(Json::as_str), Some("image"));
+        assert_eq!(
+            body.get("content").and_then(Json::as_str),
+            Some(r#"{"image_key":"img_test_1"}"#)
+        );
+    }
+
+    #[test]
+    fn upload_without_image_key_is_protocol_error() {
+        let server = Server::new(|request| {
+            if request.path == TOKEN_PATH {
+                token_response("t", 7200)
+            } else {
+                response(200, r#"{"code":0,"data":{}}"#)
+            }
+        });
+        let error = server.client().upload_image(&test_image()).unwrap_err();
+        assert!(matches!(error, RestError::Protocol(_)), "{error}");
     }
 }

@@ -1,6 +1,8 @@
 [workspace]
 resolver = '3'
 members = [
+    "crate/sekai-agent",
+    "crate/sekai-sdk",
     "crate/sekai", "crate/sekai-build", "crate/sekai-embedded", "crate/sekai-gpio", "crate/sekai-router", "crate/sekai-worker", "crate/sekai-stm32",
 ]
 

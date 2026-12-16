@@ -1,0 +1,17 @@
+{
+  "id": "example-desktop",
+  "version": "0.1.0",
+  "sdk_version": 1,
+  "entry": "sekai-plugin-example.exe",
+  "scope": "workspace",
+  "permissions": ["tools", "model", "panels", "events", "services", "desktop_ui"],
+  "provides": [{"id": "example-status", "version": 1, "capabilities": ["status"]}],
+  "config": {"label": "Desktop example"},
+  "desktop_ui": {
+    "version": 1,
+    "resources": "desktop-ui",
+    "contributions": [
+      {"id": "example", "title": "示例工作区面板", "slot": "toolbar", "entry": "index.html"}
+    ]
+  }
+}

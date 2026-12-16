@@ -75,6 +75,24 @@
   [skills/feishu-setup](skills/feishu-setup/SKILL.md)，协议与安全模型见
   [docs/sekai-feishu.md](docs/sekai-feishu.md)。零新增依赖（SHA-1/base64/
   WebSocket/pbbp 均为仓内实现）。
+- **飞书画图与图片回复**（`--feishu` + `SEKAI_IMAGE_*`）：配置
+  `SEKAI_IMAGE_BASE_URL`、`SEKAI_IMAGE_API_KEY`、`SEKAI_IMAGE_MODEL`（可选
+  `SEKAI_IMAGE_SIZE`）后，已鉴权飞书运行注入 `generate_image` 工具；Router 调用
+  OpenAI 兼容 Images API（支持 `b64_json` 与 `url` 响应），校验 PNG/JPEG/WEBP/GIF/BMP
+  与单张 ≤10 MiB（每消息最多 4 张），经飞书 `im/v1/images` 上传后以图片消息回复
+  原消息，再发送文本回复；图片失败不阻断文本。未配置时工具关闭；图像 API key
+  仅从环境变量读取并脱敏，生成图仅内存不落盘。需飞书 `im:resource` 上传权限，
+  零新增依赖（新增 `sha1::base64_decode`）。见
+  [docs/sekai-feishu.md](docs/sekai-feishu.md) §4.5 与 §8。
+- **飞书入站图片读取与多模态输入**（`--feishu` + `SEKAI_FEISHU_IMAGE_INPUT=on`）：
+  默认关闭。开启后读取 `image` 图片消息、`post` 富文本图文与引用回复的一层父消息
+  图片（单条最多 4 张、单张 ≤10 MiB、合计 ≤16 MiB，仅 PNG/JPEG/WEBP/GIF/BMP），
+  经 `GET /open-apis/im/v1/messages/{id}` 与 `/resources/{image_key}?type=image`
+  下载；以 OpenAI 兼容 `image_url` data URI 作为当前轮多模态输入交给主 LLM（需
+  视觉模型），system 追加图片不可信提示；会话历史只保存数量占位、图片仅内存
+  不落盘；失败回复中文提示、审计 `image_error:<kind>` 且不调用 LLM。零新增依赖，
+  `HttpRequest` 增加响应体上限保护。需 `im:resource` 与引用消息读取权限。见
+  [docs/sekai-feishu.md](docs/sekai-feishu.md) §4.6 与 §8。
 - **LLM 思考模式**：`SEKAI_ROUTER_REASONING_EFFORT` 启用 thinking 并指定强度
   （`low`/`high`/`max` 等，缺省仍关闭）；响应 `reasoning_content` 会回填到
   assistant 消息（带 tools 的多轮必需），`LlmConfig`/`ChatResponse` 同步扩展。

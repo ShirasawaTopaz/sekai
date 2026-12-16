@@ -34,7 +34,7 @@ sekai-router
 | 全屏 TUI | `sekai-router --tui` | 状态栏 + 滚动输出 + 输入行；非终端时自动回退 REPL |
 | 只看链路 | `sekai-router --dry-run` | 连接并列出 Worker，不调用 LLM |
 | 无头服务 | `sekai-router --serve` | stdin/stdout JSONL 协议 v1（`link`/`workers`/`tool_call`/`task`/`policy.*`/`prompt`），供 [DSH 插件](../../plugins/sekai-dsh/README.md)驱动 |
-| 飞书对话入口 | `sekai-router --feishu` | WebSocket 长连接收 IM 事件、REST 回复原消息；同会话注入元数据与最近 N 轮问答（内存，`SEKAI_FEISHU_CONTEXT_TURNS`）；详见 [docs/sekai-feishu.md](../../docs/sekai-feishu.md) |
+| 飞书对话入口 | `sekai-router --feishu` | WebSocket 长连接收 IM 事件、REST 回复原消息；同会话注入元数据与最近 N 轮问答（内存，`SEKAI_FEISHU_CONTEXT_TURNS`）；配置 `SEKAI_IMAGE_*` 时可画图并经飞书发送图片，设置 `SEKAI_FEISHU_IMAGE_INPUT=on` 可读取用户图片/富文本图文/引用图片作为多模态输入（默认关闭，需视觉模型）；详见 [docs/sekai-feishu.md](../../docs/sekai-feishu.md) |
 
 ## prompt ingress 与 `--prompt-addr`
 
@@ -71,8 +71,9 @@ LLM 评估/派工回路生成回答后按 `id` 回投。默认：交互/serve �
 `SEKAI_MQTT_ADDR`、`SEKAI_MQTT_USERNAME/PASSWORD`、`SEKAI_TOPIC_ROOT`
 （默认 `sekai/v1`）、`SEKAI_WORKER_BIN`、`SEKAI_ROUTER_TRACE`，以及调参用的
 `SEKAI_MAX_STEPS` / `SEKAI_DDL_MS` / `SEKAI_TIMEOUT_MS` / `SEKAI_WAIT_WORKER_MS` /
-`SEKAI_HTTP_TIMEOUT_MS` / `SEKAI_CONTEXT_RETAIN_STEPS` / `SEKAI_CONTEXT_BUDGET_BYTES`，以及飞书入口的 `SEKAI_FEISHU_*`（凭据/allowlist/
-`SEKAI_FEISHU_CONTEXT_TURNS` 等，见 [docs/sekai-feishu.md](../../docs/sekai-feishu.md) §8）。
+`SEKAI_HTTP_TIMEOUT_MS` / `SEKAI_CONTEXT_RETAIN_STEPS` / `SEKAI_CONTEXT_BUDGET_BYTES`，飞书入口的 `SEKAI_FEISHU_*`（凭据/allowlist/
+`SEKAI_FEISHU_CONTEXT_TURNS`/`SEKAI_FEISHU_IMAGE_INPUT` 等）与可选绘图配置
+`SEKAI_IMAGE_*`（见 [docs/sekai-feishu.md](../../docs/sekai-feishu.md) §4.5、§4.6、§8）。
 完整清单以 `sekai-router --help` 为准。
 
 > **agent 步数上限按 Worker 形态区分**：`--max-steps` / `SEKAI_MAX_STEPS` 显式给出时

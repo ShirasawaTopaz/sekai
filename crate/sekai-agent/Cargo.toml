@@ -1,0 +1,31 @@
+[package]
+name = "sekai-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sekai desktop agent host"
+
+[dependencies]
+axum = "0.8"
+cap-std = "3.4"
+cordis-rs = "=0.11.1"
+futures-util = "0.3"
+getrandom = "0.4"
+globset = "0.4"
+regex = "1"
+rusqlite = { version = "0.39", features = ["bundled"] }
+sekai = { path = "../sekai" }
+sekai-router = { path = "../sekai-router" }
+sekai-sdk = { version = "0.2.0", path = "../sekai-sdk" }
+sekai-worker = { path = "../sekai-worker" }
+serde_json = "1"
+serde_yaml = "0.9"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

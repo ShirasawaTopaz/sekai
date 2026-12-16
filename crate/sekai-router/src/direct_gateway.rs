@@ -417,11 +417,16 @@ impl DirectGateway {
     }
 
     /// 发送 Cancel 操作并等待 IO 线程确认（有界）。
-    fn dispatch_cancel(&mut self, cmd_id: u64) -> Result<(), GatewayError> {
+    fn dispatch_cancel(
+        &mut self,
+        cmd_id: u64,
+        target: Option<(String, u64)>,
+    ) -> Result<(), GatewayError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.requests
             .send(GatewayOp::Cancel {
                 cmd_id,
+                target,
                 reply: reply_tx,
             })
             .map_err(|_| GatewayError::new("link_lost", "直连 IO 线程已退出"))?;
@@ -457,7 +462,16 @@ impl WorkerGateway for DirectGateway {
     }
 
     fn cancel(&mut self, cmd_id: u64) -> Result<(), GatewayError> {
-        self.dispatch_cancel(cmd_id)
+        self.dispatch_cancel(cmd_id, None)
+    }
+
+    fn cancel_worker(
+        &mut self,
+        worker_id: &str,
+        boot_id: u64,
+        cmd_id: u64,
+    ) -> Result<(), GatewayError> {
+        self.dispatch_cancel(cmd_id, Some((worker_id.to_owned(), boot_id)))
     }
 
     fn diagnostics(&mut self) -> GatewayDiagnostics {
@@ -681,7 +695,11 @@ impl DirectIoWorker {
                 accepted,
                 management,
             } => self.dispatch_call(request, reply, accepted, management),
-            GatewayOp::Cancel { cmd_id, reply } => self.dispatch_cancel(cmd_id, reply),
+            GatewayOp::Cancel {
+                cmd_id,
+                target,
+                reply,
+            } => self.dispatch_cancel(cmd_id, target, reply),
             GatewayOp::Shutdown => return true,
         }
         false
@@ -759,7 +777,12 @@ impl DirectIoWorker {
     }
 
     /// 取消：找到 cmd_id 的属主连接后透传 `ControlPlane::cancel`。
-    fn dispatch_cancel(&mut self, cmd_id: u64, reply: Sender<Result<(), GatewayError>>) {
+    fn dispatch_cancel(
+        &mut self,
+        cmd_id: u64,
+        target: Option<(String, u64)>,
+        reply: Sender<Result<(), GatewayError>>,
+    ) {
         let now_unix = now_ms();
         let now_mono = self.now_mono_ms();
         let result = match &mut self.state {
@@ -767,9 +790,15 @@ impl DirectIoWorker {
                 let any_open = connections
                     .iter()
                     .any(|connection| connection.endpoint.is_open());
-                let target = connections
-                    .iter()
-                    .position(|connection| connection.waiters.contains_key(&cmd_id));
+                let target = connections.iter().position(|connection| {
+                    connection.waiters.contains_key(&cmd_id)
+                        && target.as_ref().is_none_or(|(worker_id, boot_id)| {
+                            connection
+                                .endpoint
+                                .worker(worker_id)
+                                .is_some_and(|worker| worker.online && worker.boot_id == *boot_id)
+                        })
+                });
                 match (target, any_open) {
                     (Some(index), _) => connections[index].cancel(cmd_id, now_unix, now_mono),
                     (None, true) => Err(GatewayError::new(

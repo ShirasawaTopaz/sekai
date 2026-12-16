@@ -1,4 +1,5 @@
-//! Six bounded Feishu Calendar v4 tools; no arbitrary HTTP/API execution.
+//! Feishu-bound tools: six bounded Calendar v4 tools plus optional image generation.
+//! No arbitrary HTTP/API execution is exposed to the model.
 //!
 //! Transport owns authentication and HTTP status handling and returns the complete
 //! Feishu `{code,msg,data}` envelope. This module validates before any request and
@@ -10,8 +11,9 @@
 //! `calendar-event/{list,get,patch,delete}.md`, and
 //! <https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/calendar-v4/calendar/list.md>.
 
+use crate::image_gen::{GeneratedImage, ImageGenerator, MAX_PROMPT_CHARS};
 use crate::{json::Json, llm::ToolDef};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const BASE: &str = "/open-apis/calendar/v4/calendars";
 const NAMES: [&str; 6] = [
@@ -22,6 +24,10 @@ const NAMES: [&str; 6] = [
     "feishu_event_update",
     "feishu_event_delete",
 ];
+/// 图像生成工具名（仅当配置了 `SEKAI_IMAGE_*` 时向模型通告）。
+pub const IMAGE_TOOL_NAME: &str = "generate_image";
+/// 每条飞书消息最多生成/发送的图片数。
+pub const MAX_IMAGES_PER_RUN: usize = 4;
 const ZONES: &[&str] = &[
     "UTC",
     "Etc/UTC",
@@ -53,19 +59,53 @@ pub trait FeishuApi: Send + Sync {
     fn request(&self, method: &str, path: &str, body: &Json) -> Result<Json, String>;
 }
 
-/// Calendar tools sharing one authenticated API transport.
+/// Calendar + optional image tools sharing one authenticated Feishu transport.
 pub struct FeishuTools {
     api: Arc<dyn FeishuApi>,
+    images: Option<ImageTools>,
 }
+
+/// 单次飞书运行内的绘图状态：生成器 + 待发送图片暂存。
+struct ImageTools {
+    generator: Arc<dyn ImageGenerator>,
+    generated: Mutex<Vec<GeneratedImage>>,
+}
+
 impl FeishuTools {
-    /// Construct tools; no requests are made until execution.
+    /// Construct calendar-only tools; no requests are made until execution.
     pub fn new(api: Arc<dyn FeishuApi>) -> Self {
-        Self { api }
+        Self { api, images: None }
     }
 
-    /// Whether this exact tool name is one of the six supported operations.
+    /// Construct tools that also expose `generate_image` for this run.
+    pub fn with_images(api: Arc<dyn FeishuApi>, generator: Arc<dyn ImageGenerator>) -> Self {
+        Self {
+            api,
+            images: Some(ImageTools {
+                generator,
+                generated: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Whether the image generation tool is advertised for this run.
+    pub fn has_image_tool(&self) -> bool {
+        self.images.is_some()
+    }
+
+    /// Drain images generated during this run (in call order) for delivery.
+    pub fn take_images(&self) -> Vec<GeneratedImage> {
+        self.images
+            .as_ref()
+            .map(|tools| {
+                std::mem::take(&mut *tools.generated.lock().unwrap_or_else(|p| p.into_inner()))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether this exact tool name is one of the supported operations.
     pub fn handles(&self, name: &str) -> bool {
-        NAMES.contains(&name)
+        NAMES.contains(&name) || (name == IMAGE_TOOL_NAME && self.images.is_some())
     }
 
     /// Strict JSON schemas; prompts require calendar discovery before choosing a target.
@@ -78,7 +118,7 @@ impl FeishuTools {
             "Patch an event in the confirmed writable calendar. Requires write permission and at least one changed field. Times must be supplied together; end must exceed start. Description updates may lose rich text.",
             "Delete an event in the confirmed writable calendar. Requires write permission; Feishu also requires organizer rights. need_notification defaults to the API's true.",
         ];
-        NAMES.iter().enumerate().map(|(i, name)| {
+        let mut defs: Vec<ToolDef> = NAMES.iter().enumerate().map(|(i, name)| {
             let (fields, required) = fields(i);
             let properties = Json::Object(fields.iter().map(|key| {
                 let schema = if ["start_time", "end_time"].contains(key) {
@@ -91,12 +131,19 @@ impl FeishuTools {
                 "type": "object", "additionalProperties": false, "properties": properties,
                 "required": Json::array(required.iter().map(|s| Json::string(*s)).collect())
             }) }
-        }).collect()
+        }).collect();
+        if self.images.is_some() {
+            defs.push(image_tool_def());
+        }
+        defs
     }
 
     /// Validate arguments and policy before I/O; return `{ok,data}` or `{ok,error}`.
     /// Calendar ACL checks are enforced remotely, never inferred from caller fields.
     pub fn execute(&self, name: &str, arguments: &str, allow_write: bool) -> Json {
+        if name == IMAGE_TOOL_NAME {
+            return self.execute_image(arguments);
+        }
         let Some(i) = NAMES.iter().position(|n| *n == name) else {
             return error("invalid_arguments", "Unknown Feishu tool");
         };
@@ -152,8 +199,90 @@ impl FeishuTools {
         // Preserve event.app_link and pagination exactly; never fabricate event links.
         crate::json!({ "ok": true, "data": data.clone() })
     }
+
+    /// Generate one image into this run's outbox; the Feishu run thread uploads and replies it.
+    fn execute_image(&self, arguments: &str) -> Json {
+        let Some(images) = &self.images else {
+            return error("invalid_arguments", "Unknown Feishu tool");
+        };
+        let parsed = Json::parse(arguments)
+            .map_err(|e| e.to_string())
+            .and_then(|args| {
+                object(&args, &["prompt", "size"])?;
+                let prompt = text(&args, "prompt", 1, MAX_PROMPT_CHARS)?
+                    .trim()
+                    .to_string();
+                let size = match args.get("size") {
+                    None => None,
+                    Some(value) => {
+                        let size = value.as_str().ok_or("size must be a string")?;
+                        if !crate::config::valid_image_size(size) {
+                            return Err(String::from("size must be WIDTHxHEIGHT (64..=4096 each)"));
+                        }
+                        Some(size.to_string())
+                    }
+                };
+                Ok((prompt, size))
+            });
+        let (prompt, size) = match parsed {
+            Ok(request) => request,
+            Err(message) => return error("invalid_arguments", &message),
+        };
+        // 持锁覆盖计数检查与生成，保证并发调用也不会超过每条消息上限。
+        let mut generated = images
+            .generated
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if generated.len() >= MAX_IMAGES_PER_RUN {
+            return error(
+                "image_limit_exceeded",
+                &format!("At most {MAX_IMAGES_PER_RUN} images can be generated per user message"),
+            );
+        }
+        match images.generator.generate(&prompt, size.as_deref()) {
+            Ok(image) => {
+                generated.push(image);
+                let index = generated.len();
+                Json::object(vec![
+                    ("ok", Json::Bool(true)),
+                    (
+                        "data",
+                        Json::object(vec![
+                            ("status", Json::string("queued_for_delivery")),
+                            ("image_index", Json::num(index as i64)),
+                            ("max_images", Json::num(MAX_IMAGES_PER_RUN as i64)),
+                            (
+                                "message",
+                                Json::string(
+                                    "Image generated; the Router will upload and reply it to the current Feishu chat automatically at the end of this run. Do not call generate_image again unless another distinct image is requested.",
+                                ),
+                            ),
+                        ]),
+                    ),
+                ])
+            }
+            Err(message) => error("image_api_error", &message),
+        }
+    }
 }
 
+fn image_tool_def() -> ToolDef {
+    ToolDef {
+        name: String::from(IMAGE_TOOL_NAME),
+        description: format!(
+            "Generate an image from a text prompt using the configured image model. The Router uploads and replies the generated image to the current Feishu chat automatically at the end of this run; up to {MAX_IMAGES_PER_RUN} images per user message. Only report success after ok:true; never fabricate a URL, image_key or base64 data."
+        ),
+        parameters: crate::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": crate::json!({
+                "prompt": crate::json!({"type": "string", "description": "Detailed description of the image to draw (nonblank, at most 2000 characters).", "minLength": 1, "maxLength": MAX_PROMPT_CHARS}),
+                "size": crate::json!({"type": "string", "description": "Optional output size WIDTHxHEIGHT, each side 64..4096 (e.g. 1024x1024 or 1536x1024). Omit to use the configured default.", "pattern": "^[1-9][0-9]{1,3}x[1-9][0-9]{1,3}$"})
+            }),
+            "required": crate::json!(["prompt"])
+        }),
+    }
+}
 fn fields(i: usize) -> (&'static [&'static str], &'static [&'static str]) {
     match i {
         0 => (&["page_size", "page_token", "sync_token"], &[]),
@@ -862,5 +991,103 @@ mod tests {
             );
             assert_eq!(fake.calls.lock().unwrap().len(), 1);
         }
+    }
+
+    struct FakeImages {
+        calls: Mutex<Vec<(String, Option<String>)>>,
+        reply: Mutex<Result<GeneratedImage, String>>,
+    }
+    impl ImageGenerator for FakeImages {
+        fn generate(&self, prompt: &str, size: Option<&str>) -> Result<GeneratedImage, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((prompt.to_string(), size.map(str::to_string)));
+            self.reply.lock().unwrap().clone()
+        }
+    }
+    fn image_fixture() -> (FeishuTools, Arc<FakeImages>) {
+        let api = Arc::new(Fake {
+            calls: Mutex::new(vec![]),
+            reply: Ok(success()),
+        });
+        let images = Arc::new(FakeImages {
+            calls: Mutex::new(vec![]),
+            reply: Mutex::new(Ok(GeneratedImage {
+                bytes: b"\x89PNG\r\n\x1a\nimage".to_vec(),
+                format: crate::image_gen::ImageFormat::Png,
+            })),
+        });
+        (FeishuTools::with_images(api, images.clone()), images)
+    }
+    #[test]
+    fn image_tool_is_opt_in_and_bounded() {
+        let (calendar_only, _) = fixture(Ok(success()));
+        assert_eq!(calendar_only.tool_defs().len(), 6);
+        assert!(!calendar_only.handles(IMAGE_TOOL_NAME));
+        let (tools, fake) = image_fixture();
+        assert!(tools.has_image_tool());
+        assert!(tools.handles(IMAGE_TOOL_NAME));
+        let defs = tools.tool_defs();
+        assert_eq!(defs.len(), 7);
+        let image = defs.iter().find(|d| d.name == IMAGE_TOOL_NAME).unwrap();
+        assert_eq!(
+            image.parameters.get("additionalProperties"),
+            Some(&Json::Bool(false))
+        );
+        let result = tools.execute(
+            IMAGE_TOOL_NAME,
+            r#"{"prompt":"一只橘猫","size":"1024x1024"}"#,
+            false,
+        );
+        assert_eq!(result.get("ok"), Some(&Json::Bool(true)));
+        assert_eq!(
+            result.get_path(&["data", "status"]).and_then(Json::as_str),
+            Some("queued_for_delivery")
+        );
+        assert_eq!(
+            fake.calls.lock().unwrap().as_slice(),
+            &[("一只橘猫".to_string(), Some("1024x1024".to_string()))]
+        );
+        let images = tools.take_images();
+        assert_eq!(images.len(), 1);
+        assert!(tools.take_images().is_empty());
+    }
+    #[test]
+    fn image_tool_validates_arguments_errors_and_limit() {
+        let (tools, fake) = image_fixture();
+        for input in [
+            r#"{}"#,
+            r#"{"prompt":"  "}"#,
+            r#"{"prompt":"cat","unknown":1}"#,
+            r#"{"prompt":"cat","size":"10x10"}"#,
+            r#"{"prompt":"cat","size":1024}"#,
+        ] {
+            assert_error(
+                &tools.execute(IMAGE_TOOL_NAME, input, true),
+                "invalid_arguments",
+            );
+        }
+        assert!(fake.calls.lock().unwrap().is_empty());
+        *fake.reply.lock().unwrap() = Err(String::from("HTTP 500"));
+        let failed = tools.execute(IMAGE_TOOL_NAME, r#"{"prompt":"cat"}"#, false);
+        assert_error(&failed, "image_api_error");
+        assert!(tools.take_images().is_empty());
+        *fake.reply.lock().unwrap() = Ok(GeneratedImage {
+            bytes: vec![1, 2, 3],
+            format: crate::image_gen::ImageFormat::Png,
+        });
+        for index in 0..MAX_IMAGES_PER_RUN {
+            let result = tools.execute(
+                IMAGE_TOOL_NAME,
+                &format!(r#"{{"prompt":"cat {index}"}}"#),
+                true,
+            );
+            assert_eq!(result.get("ok"), Some(&Json::Bool(true)), "{result}");
+        }
+        let over = tools.execute(IMAGE_TOOL_NAME, r#"{"prompt":"cat 5"}"#, true);
+        assert_error(&over, "image_limit_exceeded");
+        assert_eq!(fake.calls.lock().unwrap().len(), MAX_IMAGES_PER_RUN + 1);
+        assert_eq!(tools.take_images().len(), MAX_IMAGES_PER_RUN);
     }
 }

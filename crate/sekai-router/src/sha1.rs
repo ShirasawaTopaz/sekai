@@ -75,6 +75,69 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+/// base64 解码（RFC 4648 标准 alphabet；忽略 ASCII 空白，接受有/无 `=` 填充）。
+///
+/// 只用于图像生成响应的 `b64_json` 等可信协议字段；非法字符/长度返回错误。
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut end = cleaned.len();
+    let mut padding = 0usize;
+    while end > 0 && cleaned[end - 1] == b'=' {
+        end -= 1;
+        padding += 1;
+    }
+    if padding > 2 {
+        return Err(String::from("base64 填充非法"));
+    }
+    let data = &cleaned[..end];
+    if data.is_empty() || data.contains(&b'=') {
+        return Err(String::from("base64 填充位置非法"));
+    }
+    if padding > 0 && (data.len() + padding) % 4 != 0 {
+        return Err(String::from("base64 长度非法"));
+    }
+    if data.len() % 4 == 1 {
+        return Err(String::from("base64 长度非法"));
+    }
+    let value = |byte: u8| -> Result<u32, String> {
+        match byte {
+            b'A'..=b'Z' => Ok(u32::from(byte - b'A')),
+            b'a'..=b'z' => Ok(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Ok(u32::from(byte - b'0') + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(String::from("base64 含非法字符")),
+        }
+    };
+    let mut out = Vec::with_capacity(data.len().div_ceil(4) * 3);
+    for chunk in data.chunks(4) {
+        let vals: Vec<u32> = chunk
+            .iter()
+            .map(|byte| value(*byte))
+            .collect::<Result<_, _>>()?;
+        match vals.as_slice() {
+            [a, b, c, d] => {
+                out.push(((a << 2) | (b >> 4)) as u8);
+                out.push(((b << 4) | (c >> 2)) as u8);
+                out.push(((c << 6) | d) as u8);
+            }
+            [a, b, c] => {
+                out.push(((a << 2) | (b >> 4)) as u8);
+                out.push(((b << 4) | (c >> 2)) as u8);
+            }
+            [a, b] => out.push(((a << 2) | (b >> 4)) as u8),
+            _ => return Err(String::from("base64 长度非法")),
+        }
+    }
+    Ok(out)
+}
+
 /// 单块压缩（80 轮）。
 fn compress(state: &mut [u32; 5], block: &[u8]) {
     let mut w = [0u32; 80];
@@ -161,5 +224,29 @@ mod tests {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         // RFC 6455 §3.24 示例（握手 Accept 推导输入）。
         assert_eq!(base64_encode(b"Hello"), "SGVsbG8=");
+    }
+
+    #[test]
+    fn base64_decode_round_trips_and_rejects_malformed() {
+        for sample in [
+            &b""[..],
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            b"fooba",
+            b"foobar",
+            &[0, 255, 1, 2, 3],
+        ] {
+            let encoded = base64_encode(sample);
+            assert_eq!(base64_decode(&encoded).unwrap(), sample, "{encoded}");
+        }
+        assert_eq!(base64_decode(" Zm9v\r\n").unwrap(), b"foo");
+        // 无填充形式也接受（很多 OpenAI 兼容服务会省略尾部 `=`）。
+        assert_eq!(base64_decode("Zg").unwrap(), b"f");
+        assert_eq!(base64_decode("Zm8").unwrap(), b"fo");
+        for bad in ["A", "Zg=", "Z===", "Zg===", "Zm=8", " Zm9v!"] {
+            assert!(base64_decode(bad).is_err(), "应拒绝 {bad:?}");
+        }
     }
 }

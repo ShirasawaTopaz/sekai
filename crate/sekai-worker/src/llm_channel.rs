@@ -230,6 +230,7 @@ pub struct RouterPromptChannel {
     addr: String,
     timeout_ms: u64,
     next_id: AtomicU64,
+    token: Option<String>,
 }
 
 impl RouterPromptChannel {
@@ -239,6 +240,7 @@ impl RouterPromptChannel {
             addr: addr.into(),
             timeout_ms: ask_timeout_ms(),
             next_id: AtomicU64::new(0),
+            token: None,
         }
     }
 
@@ -248,7 +250,13 @@ impl RouterPromptChannel {
             addr: addr.into(),
             timeout_ms: timeout_ms.max(1),
             next_id: AtomicU64::new(0),
+            token: None,
         }
+    }
+
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
     }
 
     /// ingress 地址（诊断输出用）。
@@ -296,7 +304,17 @@ impl RouterPromptChannel {
         let _ = stream.set_write_timeout(Some(write_timeout));
 
         // 一行请求（无中间缓冲，直接写穿并 flush）。
-        let mut request = prompt_request(id, prompt).into_bytes();
+        let mut request = Vec::new();
+        if let Some(token) = &self.token {
+            let auth = request_line(
+                0,
+                "hello",
+                Json::object(vec![("token", Json::from(token.as_str()))]),
+            );
+            request.extend(auth.bytes());
+            request.push(b'\n');
+        }
+        request.extend(prompt_request(id, prompt).bytes());
         request.push(b'\n');
         stream.write_all(&request).map_err(|error| {
             PromptError::new("agent_error", format!("发送 prompt 请求失败：{error}"))

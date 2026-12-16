@@ -36,6 +36,7 @@
 use std::cell::Cell;
 use std::fs::File;
 use std::io::Read;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -574,6 +575,25 @@ struct ShellChild {
     job: windows_process::Job,
 }
 
+/// A child whose process group or Job Object is terminated when its owner drops it.
+pub struct ManagedChild(ShellChild);
+
+impl ManagedChild {
+    pub fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        spawn_process(command).map(Self)
+    }
+
+    pub fn child(&mut self) -> &mut Child {
+        &mut self.0.child
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        kill_process_tree(&mut self.0);
+    }
+}
+
 /// 跨平台 shell 启动：Windows `cmd /C <command>`，其余 `sh -c <command>`。
 ///
 /// - `stdin` 一律接 `NUL` / `/dev/null`：子进程**不得继承** Worker 的 stdin
@@ -582,6 +602,10 @@ struct ShellChild {
 /// - Unix 上让子进程成为新进程组组长（`process_group(0)`，pgid == 子进程
 ///   pid），超时/取消时由 [`kill_process_tree`] 按进程组杀整棵树。
 fn spawn_shell(command: &str) -> std::io::Result<ShellChild> {
+    spawn_shell_in(command, None)
+}
+
+fn spawn_shell_in(command: &str, workspace: Option<&Path>) -> std::io::Result<ShellChild> {
     #[cfg(windows)]
     let mut builder = {
         use std::os::windows::process::CommandExt;
@@ -604,6 +628,18 @@ fn spawn_shell(command: &str) -> std::io::Result<ShellChild> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(workspace) = workspace {
+        builder.current_dir(workspace).env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                builder.env(key, value);
+            }
+        }
+    }
+    spawn_process(&mut builder)
+}
+
+fn spawn_process(builder: &mut Command) -> std::io::Result<ShellChild> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -611,7 +647,7 @@ fn spawn_shell(command: &str) -> std::io::Result<ShellChild> {
     }
     #[cfg(windows)]
     {
-        let (child, job) = windows_process::spawn(&mut builder)?;
+        let (child, job) = windows_process::spawn(builder)?;
         Ok(ShellChild { child, job })
     }
     #[cfg(not(windows))]
@@ -630,7 +666,15 @@ fn spawn_command(
     cap: usize,
     keep_tail: bool,
 ) -> std::io::Result<(ShellChild, Arc<OutputSink>)> {
-    let mut child = spawn_shell(command)?;
+    let child = spawn_shell(command)?;
+    Ok(capture_command(child, cap, keep_tail))
+}
+
+fn capture_command(
+    mut child: ShellChild,
+    cap: usize,
+    keep_tail: bool,
+) -> (ShellChild, Arc<OutputSink>) {
     let sink = OutputSink::new(cap, keep_tail);
     spawn_pipe_pump(
         child.child.stdout.take().expect("stdout 已 piped"),
@@ -640,7 +684,64 @@ fn spawn_command(
         child.child.stderr.take().expect("stderr 已 piped"),
         sink.clone(),
     );
-    Ok((child, sink))
+    (child, sink)
+}
+
+pub struct WorkspaceCommandResult {
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+}
+
+/// Execute a user-approved command with the same process containment as Worker tasks.
+pub fn run_workspace_command(
+    workspace: &Path,
+    command: &str,
+    deadline: Instant,
+    is_cancelled: impl Fn() -> bool,
+) -> std::io::Result<WorkspaceCommandResult> {
+    let mut cancelled = is_cancelled();
+    let mut timed_out = Instant::now() >= deadline;
+    if cancelled || timed_out {
+        return Ok(WorkspaceCommandResult {
+            exit_code: None,
+            output: String::new(),
+            truncated: false,
+            timed_out,
+            cancelled,
+        });
+    }
+    let (mut child, sink) =
+        capture_command(spawn_shell_in(command, Some(workspace))?, 64 * 1024, false);
+    let status = loop {
+        cancelled = is_cancelled();
+        timed_out = Instant::now() >= deadline;
+        if cancelled || timed_out {
+            kill_process_tree(&mut child);
+            break Ok(None);
+        }
+        match child.child.try_wait() {
+            Ok(Some(status)) => {
+                terminate_descendants(&child);
+                break Ok(status.code());
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                kill_process_tree(&mut child);
+                break Err(error);
+            }
+        }
+    }?;
+    let (output, truncated) = finish_output(&sink, 2, Duration::from_millis(250));
+    Ok(WorkspaceCommandResult {
+        exit_code: status,
+        output: String::from_utf8_lossy(&output).into_owned(),
+        truncated,
+        timed_out,
+        cancelled,
+    })
 }
 
 /// 杀掉子进程及其整棵进程树（超时/取消/任务丢弃路径）。
@@ -648,31 +749,25 @@ fn spawn_command(
 /// 平台顺序不同（原因见各分支注释）：
 ///
 /// - Windows：Job Object 跟踪整个进程树，直接终止 Job。
-/// - Unix：子进程由 [`spawn_shell`] 以 `process_group(0)` 启动，pgid 等于
-///   子进程 pid，先 `Child::kill()` 再 `kill -KILL -<pgid>` 杀整个进程组
-///   （不引入 libc 依赖）。
+/// - Unix：子进程由 [`spawn_shell`] 以 `process_group(0)` 启动，向整个进程组发送 SIGKILL。
 ///
 /// 最后 `wait()` 收割直接子进程，避免僵尸。
 fn kill_process_tree(child: &mut ShellChild) {
+    terminate_descendants(child);
+    let _ = child.child.kill();
+    let _ = child.child.wait();
+}
+
+fn terminate_descendants(child: &ShellChild) {
     #[cfg(windows)]
     {
         child.job.terminate();
     }
-    let _ = child.child.kill();
     #[cfg(unix)]
     {
-        // 负 pid 表示"进程组"：组内还有孙进程时它们一并被 SIGKILL。
-        // 进程已被 kill、句柄仍打开时 pid/pgid 依然有效。
-        let pgid = format!("-{}", child.child.id());
-        let _ = Command::new("kill")
-            .arg("-KILL")
-            .arg(&pgid)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // SAFETY: spawn_shell creates a process group with this child's PID.
+        unsafe { libc::kill(-(child.child.id() as libc::pid_t), libc::SIGKILL) };
     }
-    let _ = child.child.wait();
 }
 
 /// 子进程输出累积缓冲：读线程并发追加；达到 `cap` 后按模式保留头部或尾部。
@@ -941,7 +1036,7 @@ impl ToolHandler for PcInfoTool {
         let cwd = std::env::current_dir()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|_| String::from("unknown"));
-        let text = format!(
+        let mut text = format!(
             "os={}\nhost={}\ncwd={}\npid={}\nllm={}\ndsh_tools={}\ngpio={}\n",
             std::env::consts::OS,
             host,
@@ -951,8 +1046,54 @@ impl ToolHandler for PcInfoTool {
             self.dsh_tools,
             self.gpio,
         );
+        if let Some(available) = std::env::current_dir()
+            .ok()
+            .and_then(|path| disk_free(&path))
+        {
+            use std::fmt::Write as _;
+            let _ = writeln!(text, "disk_free_bytes={available}");
+        }
         Ok(text.into_bytes())
     }
+}
+
+#[cfg(windows)]
+fn disk_free(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // Windows accepts null pointers for the two unrequested totals.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(available)
+}
+
+#[cfg(unix)]
+fn disk_free(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // statvfs initializes the output on success.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let stat = unsafe { stat.assume_init() };
+    (stat.f_bavail as u64).checked_mul(stat.f_frsize as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -2213,6 +2354,27 @@ mod tests {
                 thread::sleep(Duration::from_millis(20));
             }
         }
+    }
+
+    #[test]
+    fn workspace_command_cancellation_reclaims_descendants() {
+        let probe = TreeProbe::new("workspace-cancel");
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        thread::scope(|scope| {
+            let execution = scope.spawn(|| {
+                run_workspace_command(probe._dir.path(), &probe.command(), deadline, || {
+                    cancelled.load(Ordering::Acquire)
+                })
+                .unwrap()
+            });
+            probe.wait_until_alive();
+            cancelled.store(true, Ordering::Release);
+            let result = execution.join().unwrap();
+            assert!(result.cancelled);
+            assert!(!result.timed_out);
+            probe.assert_dead();
+        });
     }
 
     #[test]

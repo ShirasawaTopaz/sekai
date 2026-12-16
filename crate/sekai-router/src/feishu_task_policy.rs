@@ -217,11 +217,11 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn atomic_replace(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_replace(path: &Path, contents: &[u8]) -> io::Result<()> {
     // Do not overwrite a symlink or a directory placed at the configured path.
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Err(invalid("策略路径不是普通文件")),
+        Ok(_) => return Err(invalid("状态路径不是普通文件")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
@@ -237,17 +237,14 @@ fn atomic_replace(path: &Path, contents: &[u8]) -> io::Result<()> {
     let (temp, mut file) = (0..32)
         .find_map(|_| {
             let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let temp = parent.join(format!(
-                ".sekai-task-policy-{}-{seq}.tmp",
-                std::process::id()
-            ));
+            let temp = parent.join(format!(".sekai-state-{}-{seq}.tmp", std::process::id()));
             match options.open(&temp) {
                 Ok(file) => Some(Ok((temp, file))),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
                 Err(error) => Some(Err(error)),
             }
         })
-        .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "无法创建策略临时文件"))??;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "无法创建状态临时文件"))??;
     let written = file.write_all(contents).and_then(|_| file.sync_all());
     drop(file);
     // std::fs::rename provides same-directory replacement of an existing file on Windows and Unix.

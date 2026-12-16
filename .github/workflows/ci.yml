@@ -28,7 +28,7 @@ jobs:
         run: cargo check --workspace --all-targets
 
       - name: Test（宿主全量测试，无需硬件/网络/broker）
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       # 风格告警不阻断（当前 sekai-router 有 5 条既有 clippy 告警）；
       # 编译错误仍会失败。本地用 scripts/gate.sh 跑同一套。
@@ -56,7 +56,26 @@ jobs:
       # 覆盖 Windows 专属路径：Job Object 清理进程树、cmd /C 参数解析、
       # crossterm TUI 编译。
       - name: Test（Windows 全量测试）
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+  agent:
+    name: Desktop Agent (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo build --locked -p sekai-agent -p sekai-worker
+      - run: cargo build --locked --manifest-path examples/sekai-plugin/Cargo.toml --target-dir target/sekai-plugin-example
+      - run: node --test scripts/sekai-agent-workers.test.mjs scripts/sekai-agent-plugins.test.mjs
+      - if: runner.os == 'macOS'
+        run: cargo test --locked -p sekai-agent -p sekai-sdk -p sekai-worker
 
   stm32:
     name: STM32 ${{ matrix.board }}

@@ -6,6 +6,8 @@
 
 **把自然语言目标变成真实机器操作的最小控制平面。**
 
+在 Windows、Linux 或 macOS 上运行 `sekai-agent console` 可打开原生工作区会话和设备页。Console 支持会话恢复、文件变更和命令审批、本机 Worker 托管，以及独立发布的工具和模型插件。参见 [原生安装与 DSH 迁移](docs/sekai-agent-migration.md) 和 [插件 SDK](docs/sekai-sdk.md)。
+
 Sekai 是一个 Rust 编写的控制平面框架：常驻的 **Router** 用 LLM（DeepSeek
 function tools）把自然语言目标评估、拆解成 Task / ToolCall，派给一个或多个
 **Worker**（PC 进程或 ESP32 固件）执行，再把结果汇总成自然语言回答。第一个能跑通
@@ -77,6 +79,22 @@ cargo build --release -p sekai-router -p sekai-worker
 # 产物：target/release/sekai-router(.exe) 与 target/release/sekai-worker(.exe)
 ```
 
+### Windows x64 桌面开发预览
+
+Electron 桌面端提供工作区、会话、审批、快捷输入和 Cordis 插件页面。开发启动、Windows 打包、Edge 数据迁移及性能复测见 [桌面预览说明](apps/sekai-desktop/README.md)。
+
+### 设备管理控制台
+
+使用 Node.js 22+ 在仓库根目录运行以下命令，然后打开终端显示的地址（默认 `http://127.0.0.1:4173/`）。
+
+```sh
+node apps/sekai-console/server.mjs
+```
+
+点击「接入设备」→「启动本机 Worker」。重复一次即可在同一台电脑上试用两条独立连接。选中设备可查看系统信息、修改显示名称，或断开由控制台启动的 Worker。「查询在线设备」会逐台展示结果。查询无需 DeepSeek API key，查询记录保留在当前页面中，设备名称保存在当前浏览器。
+
+要接入其他电脑，用 `--worker-listen <管理电脑的局域网 IPv4>:7421` 启动控制台的 Router，在「接入设备」里获取命令，再到另一台电脑执行。每台电脑使用单独生成的命令，重连时使用原命令以沿用设备 ID。Worker TCP 链路仅用于可信网络，控制台页面仍只在管理电脑上访问。端口冲突时可传入 `--port 0`。按 Ctrl+C 停止控制台及其启动的 Router 和本机 Worker。
+
 ### 在 DSH 里用插件（可选）
 
 构建之后，一条命令把两个二进制接入 DSH（构建 → 部署二进制 → 安装 bundle → 自检）：
@@ -134,7 +152,7 @@ REPL 常用命令：`/help`、`/link <mqtt|stdio|tcp>`（建/换链路）、`/wo
 | 拉起子进程 | `sekai-router --link stdio`（REPL 内 `/link stdio`） | Router 直接 spawn `sekai-worker`，stdin/stdout 即链路，单进程演示 |
 | 全屏 TUI | `sekai-router --tui` | ratatui 界面：状态栏 + 滚动输出 + 输入行；非终端管道下自动回退行式 REPL |
 | 无头服务 | `sekai-router --serve` | stdin/stdout 走 JSONL 协议（链路操作不调 LLM、无需 API key；`prompt` 方法经内置回路调 LLM），供 [DSH 插件](plugins/sekai-dsh)驱动 |
-| 飞书对话入口 | `sekai-router --feishu` | WebSocket 收 IM、REST 回复，保留最近 N 轮问答（`SEKAI_FEISHU_CONTEXT_TURNS`，默认 8）；内置日历查询与日程增删改查，写入加 `--allow-write`，无需在线 Worker。需 `SEKAI_FEISHU_APP_ID`/`_APP_SECRET` 与消息 allowlist；日历以应用身份访问；详见 [飞书 API 配置与示例](docs/sekai-feishu.md#43-日历与日程工具) 与 [建连 skill](skills/feishu-setup/SKILL.md) |
+| 飞书对话入口 | `sekai-router --feishu` | WebSocket 收 IM、REST 回复，保留最近 N 轮问答（`SEKAI_FEISHU_CONTEXT_TURNS`，默认 8）；内置日历查询与日程增删改查，写入加 `--allow-write`，无需在线 Worker。需 `SEKAI_FEISHU_APP_ID`/`_APP_SECRET` 与消息 allowlist；日历以应用身份访问；配置 `SEKAI_IMAGE_*` 可按需生成并发送图片（§4.5）；设置 `SEKAI_FEISHU_IMAGE_INPUT=on` 可读取用户图片、富文本图文与引用图片作为多模态输入（默认关闭，需视觉模型，§4.6）；详见 [飞书 API 配置与示例](docs/sekai-feishu.md#43-日历与日程工具) 与 [建连 skill](skills/feishu-setup/SKILL.md) |
 | MQTT 链路 | `SEKAI_MQTT_ADDR=127.0.0.1:1883 sekai-router --goal "…"` | 嵌入式链路沿用（默认 `--link mqtt`），需要 MQTT 5 broker |
 | 只看链路 | `sekai-router --dry-run` | 连接并列出 Worker，不调用 LLM，无需 API key |
 
@@ -152,7 +170,8 @@ REPL 常用命令：`/help`、`/link <mqtt|stdio|tcp>`（建/换链路）、`/wo
 | `SEKAI_INGRESS_TOKEN` | prompt ingress 认证 token（远程连接必需；回环可省略） | 无 |
 | `SEKAI_INGRESS_ALLOW_REMOTE` | 允许 ingress 绑定非回环地址（`1` 显式开启） | 关闭 |
 | `SEKAI_HTTPS_MODE` | HTTPS 后端：`native`（默认，进程内 TLS）/ `helper`（node/curl 回退） | `native` |
-| `SEKAI_FEISHU_APP_ID` / `SEKAI_FEISHU_APP_SECRET` / `SEKAI_FEISHU_ALLOW_USERS` / `SEKAI_FEISHU_ALLOW_CHATS` / `SEKAI_FEISHU_CONTEXT_TURNS` | 飞书入口凭据、allowlist 与会话上下文轮数（默认全拒、禁 `*`；`--feishu` 必需凭据；`CONTEXT_TURNS` 默认 8、0 关闭多轮记忆；其余 `SEKAI_FEISHU_*` 见 [docs/sekai-feishu.md](docs/sekai-feishu.md) §8） | 无 / 空 / 8 |
+| `SEKAI_FEISHU_APP_ID` / `SEKAI_FEISHU_APP_SECRET` / `SEKAI_FEISHU_ALLOW_USERS` / `SEKAI_FEISHU_ALLOW_CHATS` / `SEKAI_FEISHU_CONTEXT_TURNS` / `SEKAI_FEISHU_IMAGE_INPUT` | 飞书入口凭据、allowlist、会话上下文轮数与入站图片读取（默认全拒、禁 `*`；`--feishu` 必需凭据；`CONTEXT_TURNS` 默认 8、0 关闭多轮记忆；`IMAGE_INPUT=on` 开启图片读取，默认 `off`，§4.6；其余见 [docs/sekai-feishu.md](docs/sekai-feishu.md) §8） | 无 / 空 / 8 / off |
+| `SEKAI_IMAGE_BASE_URL` / `SEKAI_IMAGE_API_KEY` / `SEKAI_IMAGE_MODEL` / `SEKAI_IMAGE_SIZE` | 飞书绘图：OpenAI 兼容图像 API（三项必需成组，缺省关闭；`SIZE` 可选 `WxH`；API key 只从环境读取并脱敏） | 无（关闭） |
 | `SEKAI_PC_EXEC_MS` | Worker `pc.exec` 内部超时（100..=300000） | `10000` |
 | `SEKAI_PC_ASK_MS` | Worker `pc.ask` 内部硬超时（1000..=300000） | `300000` |
 | `SEKAI_DSH_TOOL_MS` | Worker `dsh.call` DSH 工具桥等待上限（1000..=600000） | `300000` |

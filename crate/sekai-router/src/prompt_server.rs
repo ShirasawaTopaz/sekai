@@ -60,7 +60,7 @@ use crate::agent::{Agent, AgentConfig, AgentStatus, CancelToken, ConversationCon
 use crate::feishu_task_policy::{Mutation, MutationResult, TaskPolicyStore};
 use crate::gateway::{GatewayHandle, WorkerGateway};
 use crate::json::Json;
-use crate::llm::{ChatClient, Usage};
+use crate::llm::{ChatClient, MessageImage, Usage};
 use crate::tools::{self, Policy};
 use crate::trace::TraceWriter;
 
@@ -298,7 +298,7 @@ impl<C: ChatClient + Clone> PromptCore<C> {
         text: &str,
         max_steps: Option<u32>,
     ) -> Result<PromptRunResult, PromptRunError> {
-        self.run_prompt_inner(text, max_steps, None, None, None)
+        self.run_prompt_inner(text, max_steps, None, None, None, Vec::new())
     }
 
     /// 同 [`PromptCore::run_prompt`]，额外挂上协作式取消令牌。
@@ -312,7 +312,7 @@ impl<C: ChatClient + Clone> PromptCore<C> {
         max_steps: Option<u32>,
         cancel: CancelToken,
     ) -> Result<PromptRunResult, PromptRunError> {
-        self.run_prompt_inner(text, max_steps, Some(cancel), None, None)
+        self.run_prompt_inner(text, max_steps, Some(cancel), None, None, Vec::new())
     }
 
     /// 同 [`PromptCore::run_prompt_with_cancel`]，额外注入带外前端的会话上下文
@@ -328,7 +328,14 @@ impl<C: ChatClient + Clone> PromptCore<C> {
         cancel: CancelToken,
         context: ConversationContext,
     ) -> Result<PromptRunResult, PromptRunError> {
-        self.run_prompt_inner(text, max_steps, Some(cancel), Some(context), None)
+        self.run_prompt_inner(
+            text,
+            max_steps,
+            Some(cancel),
+            Some(context),
+            None,
+            Vec::new(),
+        )
     }
 
     /// 已鉴权飞书消息专用：本轮注入飞书 API，无在线 Worker 也能执行。
@@ -341,10 +348,37 @@ impl<C: ChatClient + Clone> PromptCore<C> {
         context: ConversationContext,
         tools: Arc<crate::feishu_api::FeishuTools>,
     ) -> Result<PromptRunResult, PromptRunError> {
-        self.run_prompt_inner(text, max_steps, Some(cancel), Some(context), Some(tools))
+        self.run_prompt_inner(
+            text,
+            max_steps,
+            Some(cancel),
+            Some(context),
+            Some(tools),
+            Vec::new(),
+        )
     }
 
-    /// `run_prompt*` 的共同实现（取消令牌与会话上下文均可选）。
+    /// 同 [`PromptCore::run_feishu_prompt`]，并把本轮图片附加到当前 user 消息。
+    pub fn run_feishu_prompt_with_images(
+        &self,
+        text: &str,
+        max_steps: Option<u32>,
+        cancel: CancelToken,
+        context: ConversationContext,
+        tools: Arc<crate::feishu_api::FeishuTools>,
+        images: Vec<MessageImage>,
+    ) -> Result<PromptRunResult, PromptRunError> {
+        self.run_prompt_inner(
+            text,
+            max_steps,
+            Some(cancel),
+            Some(context),
+            Some(tools),
+            images,
+        )
+    }
+
+    /// `run_prompt*` 的共同实现（取消令牌、会话上下文、图片均可选）。
     fn run_prompt_inner(
         &self,
         text: &str,
@@ -352,6 +386,7 @@ impl<C: ChatClient + Clone> PromptCore<C> {
         cancel: Option<CancelToken>,
         context: Option<ConversationContext>,
         feishu_tools: Option<Arc<crate::feishu_api::FeishuTools>>,
+        images: Vec<MessageImage>,
     ) -> Result<PromptRunResult, PromptRunError> {
         let gateway = self
             .gateway
@@ -401,6 +436,9 @@ impl<C: ChatClient + Clone> PromptCore<C> {
         }
         if let Some(tools) = feishu_tools {
             agent = agent.with_feishu_tools(tools);
+        }
+        if !images.is_empty() {
+            agent = agent.with_current_images(images);
         }
         match agent.run(text) {
             Ok(outcome) => Ok(PromptRunResult {

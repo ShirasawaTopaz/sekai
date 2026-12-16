@@ -18,6 +18,7 @@
 //! | SEKAI_ROUTER_TRACE | - | JSONL trace 路径 |
 //! | SEKAI_PROMPT_ADDR | - | prompt ingress 监听地址（HOST:PORT 或 off） |
 //! | SEKAI_FEISHU_* | - | 飞书入口配置（`--feishu`；见 docs/sekai-feishu.md §8） |
+//! | SEKAI_IMAGE_* | - | 飞书绘图工具（OpenAI 兼容 Images API；见 docs/sekai-feishu.md §8） |
 //! | SEKAI_MAX_STEPS / SEKAI_DDL_MS / SEKAI_TIMEOUT_MS / SEKAI_WAIT_WORKER_MS / SEKAI_HTTP_TIMEOUT_MS | - | 调参（MAX_STEPS 缺省：直连 PC Worker 不设上限、MQTT 为 12） |
 //! | SEKAI_CONTEXT_RETAIN_STEPS / SEKAI_CONTEXT_BUDGET_BYTES | - | 上下文治理：保留工具结果轮数 / 估算字节预算 |
 
@@ -141,14 +142,26 @@ pub const ENV_FEISHU_ALLOW_CHATS: &str = "SEKAI_FEISHU_ALLOW_CHATS";
 pub const ENV_FEISHU_TASK_ADMINS: &str = "SEKAI_FEISHU_TASK_ADMINS";
 /// 环境变量名：飞书动态 Task 授权文件（绝对路径）。
 pub const ENV_FEISHU_TASK_POLICY_FILE: &str = "SEKAI_FEISHU_TASK_POLICY_FILE";
-/// 环境变量名：收到消息先回「正在处理」（on/off）。
+/// Optional file used to persist private Feishu reminders.
+pub const ENV_FEISHU_REMINDER_FILE: &str = "SEKAI_FEISHU_REMINDER_FILE";
+/// 环境变量名：慢任务回复「正在处理」（on/off）。
 pub const ENV_FEISHU_ACK: &str = "SEKAI_FEISHU_ACK";
 /// 环境变量名：每消息 agent 步数上限（1..=32；缺省随全局）。
 pub const ENV_FEISHU_MAX_STEPS: &str = "SEKAI_FEISHU_MAX_STEPS";
 /// 环境变量名：每会话保留的最近问答轮数（0 = 只注入会话元数据）。
 pub const ENV_FEISHU_CONTEXT_TURNS: &str = "SEKAI_FEISHU_CONTEXT_TURNS";
+/// 环境变量名：飞书入站图片读取（on/off；默认 off）。
+pub const ENV_FEISHU_IMAGE_INPUT: &str = "SEKAI_FEISHU_IMAGE_INPUT";
 /// 飞书会话上下文默认保留轮数。
 pub const DEFAULT_FEISHU_CONTEXT_TURNS: usize = 8;
+/// 环境变量名：图像生成 API base URL（OpenAI 兼容，`SEKAI_IMAGE_*` 三项之一）。
+pub const ENV_IMAGE_BASE_URL: &str = "SEKAI_IMAGE_BASE_URL";
+/// 环境变量名：图像生成 API key（Debug 脱敏）。
+pub const ENV_IMAGE_API_KEY: &str = "SEKAI_IMAGE_API_KEY";
+/// 环境变量名：图像生成模型名。
+pub const ENV_IMAGE_MODEL: &str = "SEKAI_IMAGE_MODEL";
+/// 环境变量名：可选默认图片尺寸（`WIDTHxHEIGHT`）。
+pub const ENV_IMAGE_SIZE: &str = "SEKAI_IMAGE_SIZE";
 
 /// Worker 链路类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -330,6 +343,8 @@ pub struct Config {
     pub feishu: bool,
     /// 飞书入口配置（`SEKAI_FEISHU_*`；凭据仅在 `--feishu` 时要求非空）。
     pub feishu_config: FeishuConfig,
+    /// 图像生成配置（`SEKAI_IMAGE_*`；缺省 = 关闭飞书 `generate_image` 工具）。
+    pub image: Option<ImageConfig>,
     /// link 是否被显式指定（`SEKAI_LINK` 或 `--link`）；feishu 形态据此
     /// 决定是否覆盖为默认 tcp。
     link_explicit: bool,
@@ -384,6 +399,7 @@ impl fmt::Debug for Config {
             .field("serve", &self.serve)
             .field("feishu", &self.feishu)
             .field("feishu_config", &self.feishu_config)
+            .field("image", &self.image)
             .field("prompt_addr", &self.prompt_addr)
             .field("trace_path", &self.trace_path)
             .finish()
@@ -515,6 +531,7 @@ impl Config {
         }
         let wait_worker_ms = env_u64(env, ENV_WAIT_WORKER_MS)?.unwrap_or(DEFAULT_WAIT_WORKER_MS);
         let feishu_config = FeishuConfig::from_env_map(env)?;
+        let image = ImageConfig::from_env_map(env)?;
         Ok(Self {
             goal: None,
             api_key,
@@ -548,6 +565,7 @@ impl Config {
             serve: false,
             feishu: false,
             feishu_config,
+            image,
             link_explicit,
             max_steps_explicit,
             // 环境变量原始值（可为 off）；apply_args 里统一校验并按运行形态
@@ -912,12 +930,16 @@ pub struct FeishuConfig {
     pub allow_chats: Vec<String>,
     /// 可选的飞书动态 Task 管理配置。
     pub task_admin: Option<FeishuTaskAdminConfig>,
-    /// 收到消息先回「正在处理」（默认开）。
+    /// An absolute file path enables private reminders.
+    pub reminder_file: Option<PathBuf>,
+    /// 慢任务回复「正在处理」（默认开）。
     pub ack: bool,
     /// 每消息 agent 步数上限（None = 随全局 `SEKAI_MAX_STEPS`）。
     pub max_steps: Option<u32>,
     /// 每会话保留的最近问答轮数（0 = 只注入会话元数据，不保留历史）。
     pub context_turns: usize,
+    /// 是否读取用户发送/引用的飞书图片并作为多模态输入交给 LLM。
+    pub image_input: bool,
 }
 
 impl fmt::Debug for FeishuConfig {
@@ -929,9 +951,11 @@ impl fmt::Debug for FeishuConfig {
             .field("allow_users", &self.allow_users)
             .field("allow_chats", &self.allow_chats)
             .field("task_admin_configured", &self.task_admin.is_some())
+            .field("reminders_configured", &self.reminder_file.is_some())
             .field("ack", &self.ack)
             .field("max_steps", &self.max_steps)
             .field("context_turns", &self.context_turns)
+            .field("image_input", &self.image_input)
             .finish()
     }
 }
@@ -988,18 +1012,145 @@ impl FeishuConfig {
                 value as usize
             }
         };
+        let image_input = match env_string(env, &[ENV_FEISHU_IMAGE_INPUT]).as_deref() {
+            None | Some("off") | Some("OFF") => false,
+            Some("on") | Some("ON") => true,
+            Some(other) => {
+                return Err(ConfigError::InvalidEnv {
+                    name: ENV_FEISHU_IMAGE_INPUT,
+                    message: format!("必须为 on/off：{other}"),
+                });
+            }
+        };
+        let task_admin = FeishuTaskAdminConfig::from_env_map(env)?;
+        let reminder_file = env_string(env, &[ENV_FEISHU_REMINDER_FILE]).map(PathBuf::from);
+        if reminder_file.as_ref().is_some_and(|path| {
+            !path.is_absolute()
+                || path.file_name().is_none()
+                || task_admin
+                    .as_ref()
+                    .is_some_and(|admin| admin.policy_file == *path)
+        }) {
+            return Err(ConfigError::InvalidEnv {
+                name: ENV_FEISHU_REMINDER_FILE,
+                message: String::from("必须指定独立的绝对文件路径"),
+            });
+        }
         Ok(Self {
             app_id,
             app_secret,
             domain,
             allow_users,
             allow_chats,
-            task_admin: FeishuTaskAdminConfig::from_env_map(env)?,
+            task_admin,
+            reminder_file,
             ack,
             max_steps,
             context_turns,
+            image_input,
         })
     }
+}
+
+/// 图片生成配置（`SEKAI_IMAGE_*`，OpenAI 兼容 Images API）。
+///
+/// `BASE_URL` / `API_KEY` / `MODEL` 三项要么全部缺省（关闭绘图工具），要么
+/// 全部非空；只配置一部分时启动即报错。`SIZE` 可选，格式为 `WIDTHxHEIGHT`
+/// （每边 64..=4096）。凭据只从环境变量读取，Debug 输出脱敏。
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImageConfig {
+    /// OpenAI 兼容 API base URL（无尾斜杠）。
+    pub base_url: String,
+    /// 图像生成 API key。
+    pub api_key: String,
+    /// 图像生成模型名。
+    pub model: String,
+    /// 可选默认尺寸（`WIDTHxHEIGHT`）。
+    pub size: Option<String>,
+}
+
+impl fmt::Debug for ImageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImageConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("model", &self.model)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl ImageConfig {
+    /// 从环境构造；三项必需变量全空返回 `Ok(None)`（工具关闭）。
+    pub fn from_env_map(env: &HashMap<String, String>) -> Result<Option<Self>, ConfigError> {
+        let base_url = env_string(env, &[ENV_IMAGE_BASE_URL]);
+        let api_key = env_string(env, &[ENV_IMAGE_API_KEY]);
+        let model = env_string(env, &[ENV_IMAGE_MODEL]);
+        let size = env_string(env, &[ENV_IMAGE_SIZE]);
+        if base_url.is_none() && api_key.is_none() && model.is_none() {
+            if size.is_some() {
+                return Err(ConfigError::InvalidEnv {
+                    name: ENV_IMAGE_SIZE,
+                    message: String::from(
+                        "需同时设置 SEKAI_IMAGE_BASE_URL / SEKAI_IMAGE_API_KEY / SEKAI_IMAGE_MODEL",
+                    ),
+                });
+            }
+            return Ok(None);
+        }
+        let required = |value: Option<String>, name: &'static str| {
+            value.ok_or(ConfigError::InvalidEnv {
+                name,
+                message: String::from(
+                    "SEKAI_IMAGE_BASE_URL / SEKAI_IMAGE_API_KEY / SEKAI_IMAGE_MODEL 必须同时设置",
+                ),
+            })
+        };
+        let base_url = required(base_url, ENV_IMAGE_BASE_URL)?;
+        let api_key = required(api_key, ENV_IMAGE_API_KEY)?;
+        let model = required(model, ENV_IMAGE_MODEL)?;
+        if !(base_url.starts_with("https://") || base_url.starts_with("http://"))
+            || base_url.len() <= "https://".len()
+            || base_url.chars().any(char::is_whitespace)
+        {
+            return Err(ConfigError::InvalidEnv {
+                name: ENV_IMAGE_BASE_URL,
+                message: format!("必须为 http(s):// 开头的 URL：{base_url}"),
+            });
+        }
+        let base_url = base_url.trim_end_matches('/').to_string();
+        if let Some(size) = &size
+            && !valid_image_size(size)
+        {
+            return Err(ConfigError::InvalidEnv {
+                name: ENV_IMAGE_SIZE,
+                message: format!("必须为 WIDTHxHEIGHT（每边 64..=4096）：{size}"),
+            });
+        }
+        Ok(Some(Self {
+            base_url,
+            api_key,
+            model,
+            size,
+        }))
+    }
+}
+
+/// 校验图像尺寸文本 `WIDTHxHEIGHT`（ASCII 十进制，每边 64..=4096）。
+pub fn valid_image_size(value: &str) -> bool {
+    let Some((width, height)) = value.split_once('x') else {
+        return false;
+    };
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 5
+            && !part.starts_with('0')
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && part
+                .parse::<u32>()
+                .is_ok_and(|number| (64..=4096).contains(&number))
+    };
+    valid(width) && valid(height)
 }
 
 /// 解析逗号分隔 id 列表：trim、丢弃空项；值含 `*` 视为配置错误
@@ -1103,10 +1254,16 @@ pub fn usage() -> String {
   {ENV_PROMPT_ADDR}     prompt ingress 监听地址（HOST:PORT 或 off），默认按运行形态
   SEKAI_FEISHU_*        飞书入口配置（--feishu）：_APP_ID/_APP_SECRET 必需，
                         _DOMAIN/_ALLOW_USERS/_ALLOW_CHATS/_ACK/_MAX_STEPS/
-                        _CONTEXT_TURNS 可选（docs/sekai-feishu.md §8）
+                        _CONTEXT_TURNS/_IMAGE_INPUT 可选（docs/sekai-feishu.md §8）
+  {ENV_FEISHU_IMAGE_INPUT}
+                        读取用户发送/引用的飞书图片（on/off，默认 off；需视觉模型
+                        与 im:resource 等权限，见 docs/sekai-feishu.md §4.6）
+  SEKAI_IMAGE_*         飞书绘图工具（OpenAI 兼容 Images API）：_BASE_URL/
+                        _API_KEY/_MODEL 需同时设置才启用；_SIZE 可选（WxH）
   {ENV_FEISHU_TASK_ADMINS}
                         允许 /task 管理的飞书 open_id（逗号分隔，另须通过普通 allowlist）
   {ENV_FEISHU_TASK_POLICY_FILE}
+  {ENV_FEISHU_REMINDER_FILE}  飞书私聊提醒状态文件（可选，绝对路径）
                         动态 Task 授权的绝对文件路径（与 {ENV_FEISHU_TASK_ADMINS} 成对配置）
   {ENV_MAX_STEPS}        agent 最大步数（1..=64）；缺省按链路：直连 PC Worker
                         （stdio/tcp）不设上限，MQTT/嵌入式保留 {DEFAULT_MAX_STEPS}
@@ -1753,6 +1910,7 @@ mod tests {
         map.insert(String::from(ENV_FEISHU_MAX_STEPS), String::from("8"));
         map.insert(String::from(ENV_FEISHU_CONTEXT_TURNS), String::from("3"));
         map.insert(String::from(ENV_FEISHU_ACK), String::from("off"));
+        map.insert(String::from(ENV_FEISHU_IMAGE_INPUT), String::from("on"));
         let config = Config::from_env_map(&map).unwrap();
         assert_eq!(
             config.feishu_config.allow_chats,
@@ -1760,9 +1918,42 @@ mod tests {
         );
         assert_eq!(config.feishu_config.allow_users, vec!["ou_x"]);
         assert!(!config.feishu_config.ack);
+        assert!(config.feishu_config.image_input);
         assert_eq!(config.feishu_config.max_steps, Some(8));
         assert_eq!(config.feishu_config.context_turns, 3);
         assert_eq!(config.feishu_config.domain, DEFAULT_FEISHU_DOMAIN);
+    }
+
+    #[test]
+    fn feishu_image_input_defaults_off_and_validates() {
+        let config = Config::from_env_map(&feishu_env()).unwrap();
+        assert!(!config.feishu_config.image_input);
+
+        let mut map = feishu_env();
+        map.insert(String::from(ENV_FEISHU_IMAGE_INPUT), String::from("ON"));
+        assert!(
+            Config::from_env_map(&map)
+                .unwrap()
+                .feishu_config
+                .image_input
+        );
+
+        map.insert(String::from(ENV_FEISHU_IMAGE_INPUT), String::from("off"));
+        assert!(
+            !Config::from_env_map(&map)
+                .unwrap()
+                .feishu_config
+                .image_input
+        );
+
+        map.insert(String::from(ENV_FEISHU_IMAGE_INPUT), String::from("maybe"));
+        assert!(matches!(
+            Config::from_env_map(&map),
+            Err(ConfigError::InvalidEnv {
+                name: ENV_FEISHU_IMAGE_INPUT,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1777,6 +1968,103 @@ mod tests {
         map.insert(String::from(ENV_FEISHU_CONTEXT_TURNS), String::from("0"));
         let config = Config::from_env_map(&map).unwrap();
         assert_eq!(config.feishu_config.context_turns, 0);
+    }
+
+    #[test]
+    fn image_config_absent_disables_and_partial_is_rejected() {
+        let config = Config::from_env_map(&feishu_env()).unwrap();
+        assert!(config.image.is_none());
+
+        let mut map = feishu_env();
+        map.insert(String::from(ENV_IMAGE_SIZE), String::from("1024x1024"));
+        assert!(matches!(
+            Config::from_env_map(&map),
+            Err(ConfigError::InvalidEnv {
+                name: ENV_IMAGE_SIZE,
+                ..
+            })
+        ));
+
+        for present in [
+            (ENV_IMAGE_BASE_URL, "https://img.example"),
+            (ENV_IMAGE_API_KEY, "img-key"),
+            (ENV_IMAGE_MODEL, "image-model"),
+        ] {
+            let mut map = feishu_env();
+            map.insert(String::from(present.0), String::from(present.1));
+            assert!(
+                matches!(
+                    Config::from_env_map(&map),
+                    Err(ConfigError::InvalidEnv { .. })
+                ),
+                "仅设置 {} 应报配置错误",
+                present.0
+            );
+        }
+    }
+
+    #[test]
+    fn image_config_parses_and_redacts_key() {
+        let mut map = feishu_env();
+        map.insert(
+            String::from(ENV_IMAGE_BASE_URL),
+            String::from("http://127.0.0.1:9000/"),
+        );
+        map.insert(
+            String::from(ENV_IMAGE_API_KEY),
+            String::from("image-secret"),
+        );
+        map.insert(String::from(ENV_IMAGE_MODEL), String::from("img-model"));
+        map.insert(String::from(ENV_IMAGE_SIZE), String::from("1024x1024"));
+        let config = Config::from_env_map(&map).unwrap();
+        let image = config.image.as_ref().expect("image config");
+        assert_eq!(image.base_url, "http://127.0.0.1:9000");
+        assert_eq!(image.model, "img-model");
+        assert_eq!(image.size.as_deref(), Some("1024x1024"));
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("image-secret"), "{rendered}");
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn image_config_rejects_invalid_values() {
+        let base = |url: &str, size: Option<&str>| {
+            let mut map = feishu_env();
+            map.insert(String::from(ENV_IMAGE_BASE_URL), String::from(url));
+            map.insert(String::from(ENV_IMAGE_API_KEY), String::from("k"));
+            map.insert(String::from(ENV_IMAGE_MODEL), String::from("m"));
+            if let Some(size) = size {
+                map.insert(String::from(ENV_IMAGE_SIZE), String::from(size));
+            }
+            map
+        };
+        for url in ["ftp://x", "https://", "http://bad url"] {
+            assert!(
+                Config::from_env_map(&base(url, None)).is_err(),
+                "bad url {url}"
+            );
+        }
+        for size in [
+            "1024",
+            "1024X1024",
+            "0x1024",
+            "063x1024",
+            "10x10",
+            "4096x4097",
+            "5000x5000",
+            "1024x",
+        ] {
+            assert!(
+                Config::from_env_map(&base("https://img.example", Some(size))).is_err(),
+                "bad size {size}"
+            );
+        }
+        for size in ["64x64", "1024x1024", "1536x1024"] {
+            assert!(
+                Config::from_env_map(&base("https://img.example", Some(size))).is_ok(),
+                "valid size {size}"
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 ---
 name: feishu-setup
-description: 在用户想把飞书（Feishu/Lark）接入 sekai-router 作为对话入口时使用——从零引导完成飞书企业自建应用创建、机器人能力、长连接事件订阅、权限申请、allowlist 配置，直到 sekai-router --feishu 收发验证通过。涉及 SEKAI_FEISHU_* 环境变量、--feishu 启动、飞书建连排障时加载。
+description: 在用户想把飞书（Feishu/Lark）接入 sekai-router 作为对话入口时使用——从零引导完成飞书企业自建应用创建、机器人能力、长连接事件订阅、权限申请、allowlist 配置，直到 sekai-router --feishu 收发验证通过（可选配置 SEKAI_IMAGE_* 启用绘图，SEKAI_FEISHU_IMAGE_INPUT=on 启用用户图片读取）。涉及 SEKAI_FEISHU_* / SEKAI_IMAGE_* 环境变量、--feishu 启动、飞书建连排障时加载。
 ---
 
 # Sekai × 飞书建连引导
@@ -64,7 +64,11 @@ description: 在用户想把飞书（Feishu/Lark）接入 sekai-router 作为对
 4. 「权限管理」开通（按第 0 步场景裁剪）：
    - 单聊接收：`im:message.p2p_msg:readonly`；
    - 群聊接收：`im:message.group_at_msg:readonly`（或合并的 `im:message`）；
-   - 发送：`im:message:send_as_bot`。
+   - 发送：`im:message:send_as_bot`；
+   - 上传图片（可选，仅在启用绘图时需要）：`im:resource`；
+   - 读取用户图片/引用回复图片（可选，仅在启用 `SEKAI_FEISHU_IMAGE_INPUT=on`
+     时需要）：`im:resource`（读取消息资源）与读取消息内容权限（如
+     `im:message:readonly`，用于读取引用父消息）；准确 scope 以控制台与设计文档 §9 为准。
 5. 让用户逐项回报勾选结果，你对照核对 scope 名。
 
 **检查点 2**：机器人能力已添加；订阅方式为长连接；事件列表含
@@ -115,6 +119,19 @@ description: 在用户想把飞书（Feishu/Lark）接入 sekai-router 作为对
 **检查点 5**：allowlist 已设且不含 `*`；启动横幅显示 `allow_users/allow_chats`
 数量 ≥1。
 
+可选：启用绘图（不需要可跳过）。按设计文档 §8 让用户自行设置
+`SEKAI_IMAGE_BASE_URL`、`SEKAI_IMAGE_API_KEY`、`SEKAI_IMAGE_MODEL`（可选
+`SEKAI_IMAGE_SIZE`，形如 `1024x1024`）；API key 不得粘贴到对话里，只校验非空。
+三项必须同时设置，只设一部分 Router 启动会报配置错误（退出码 2）。启用后应用需
+额外开通 `im:resource` 上传图片权限（第 2 步第 4 项）。
+
+可选：读取用户发来的图片（不需要可跳过）。按设计文档 §4.6 让用户自行设置
+`SEKAI_FEISHU_IMAGE_INPUT=on`（默认 `off`），并要求主 LLM 支持 OpenAI 兼容
+多模态 `image_url`（视觉模型）；同时按第 2 步第 4 项开通读取消息资源与读取消息
+内容权限（`im:resource`、`im:message:readonly` 等，以控制台为准）。支持图片
+消息、富文本图文与引用回复图片；单条最多 4 张、单张 ≤10 MiB、合计 ≤16 MiB，
+仅内存处理不落盘。
+
 ## 第 6 步：端到端验证
 
 让用户在飞书依次发送，你盯 stderr 审计行核对 outcome：
@@ -124,8 +141,15 @@ description: 在用户想把飞书（Feishu/Lark）接入 sekai-router 作为对
    「已收到，正在处理…」（若 `SEKAI_FEISHU_ACK=on`，默认开），再收答案
    reply；审计行 `outcome=ok`。
 3. （可选）长任务运行中发 `/cancel` → 回「已请求取消」。
+4. （可选，已配置 `SEKAI_IMAGE_*` 时）发送「画一只橘猫」→ 先收到图片消息，再
+   收到文本回复；审计行 `images_sent=1 images_failed=0`。
+5. （可选，已开启 `SEKAI_FEISHU_IMAGE_INPUT=on` 时）发送一张图片并问「这张图
+   里有什么」→ 机器人按图片内容回答；或引用一条图片消息回复「这是什么」→
+   也能读取引用图片；审计行 `outcome=ok`。未开启时发图片应收到「当前未启用
+   图片读取功能」。
 
-**检查点 6**：两轮对话均收到正确回复；审计行无 `denied`/`error:`/`busy`。
+**检查点 6**：上述检查通过；审计行无 `denied`/`error:`/`busy`（启用绘图时
+`images_failed=0`）。
 
 全部通过 → 建连完成。向用户交代：进程常驻（Ctrl-C 退出）；环境变量建议
 固化到启动脚本；安全提醒（allowlist 保持最小、Secret 不入库不进聊天记录、
@@ -139,7 +163,13 @@ description: 在用户想把飞书（Feishu/Lark）接入 sekai-router 作为对
 | --- | --- | --- |
 | 启动即退，退出码 3，stderr 提到 403 / 514 / `1000040350` | 凭据错 / 连接数超限（永久拒绝） | §3.6 |
 | endpoint 报 `code=1`/`1000040343` 后重试不停 | 开放平台暂不可用，等或查公告 | §3.1 |
-| 退出码 2 | 配置错：缺 APP_ID/SECRET、旗标冲突、allowlist 含 `*` | §8 |
+| 退出码 2 | 配置错：缺 APP_ID/SECRET、旗标冲突、allowlist 含 `*`、`SEKAI_IMAGE_*` 部分配置或非法 | §8 |
+| 画图返回失败或 `image_api_error` | 图像服务不可达/超时/鉴权失败，或参数非法；核对 `SEKAI_IMAGE_BASE_URL/API_KEY/MODEL` 与审计 outcome | §4.5、§8 |
+| 画图后文本回复了但收不到图片 / `images_failed>0` | 缺 `im:resource` 上传权限，或图片超出飞书大小/格式限制；看审计计数 | §4.5、§9 |
+| 发图片回复「当前未启用图片读取功能」 | `SEKAI_FEISHU_IMAGE_INPUT` 未设为 `on` | §4.6、§8 |
+| 读图失败 / 审计 `image_error:image_api_denied` | 缺 `im:resource` 资源读取或引用消息读取权限（如 `im:message:readonly`）；按错误里的 code 对照飞书权限页 | §4.6、§9 |
+| 读图失败 / 审计 `image_error:image_too_large` 或 `image_unsupported` | 单张 >10 MiB、合计 >16 MiB 或非 PNG/JPEG/WEBP/GIF/BMP；压缩/转换后重发 | §4.6 |
+| 图片已附但模型说看不到 / 返回 `agent_error` | 主模型不支持 `image_url` 多模态输入，换用视觉模型 | §4.6 |
 | `飞书长连接已建立` 但发消息无任何反应 | 应用未发布（第 3 步）/ 事件未订阅 / 没选长连接 / 权限缺失 | §9、§3.5 |
 | 收到「未授权」 | allowlist 未含该用户/会话 → 回第 5 步 | §6.1 |
 | 回复 `LLM 未配置` | `DEEPSEEK_API_KEY` 未设 → 回第 0 步 | §5.2 |
@@ -149,7 +179,11 @@ description: 在用户想把飞书（Feishu/Lark）接入 sekai-router 作为对
 
 ## 边界（主动告知用户）
 
-V1 仅支持**文本消息**、不支持图片/卡片交互、不支持经 HTTP 代理的连接。
-同会话多轮记忆默认开启：Router 在**内存**中按会话保留最近
-`SEKAI_FEISHU_CONTEXT_TURNS` 轮（默认 8，0 关闭），进程重启清空、不落盘；
-其余后续方向见设计文档 §12。
+入站支持**文本消息**与可选图片读取：默认 `SEKAI_FEISHU_IMAGE_INPUT=off`，开启后
+可读取图片消息、富文本图文与引用回复图片（一层父消息），受单条 4 张、单张
+10 MiB、合计 16 MiB 限制，图片仅内存处理不落盘、会话历史只存数量占位，且需
+主 LLM 支持多模态与相应读取权限（设计文档 §4.6）。不支持卡片交互、经 HTTP
+代理的连接、文件/语音/视频消息；配置 `SEKAI_IMAGE_*` 后可按用户要求**生成并
+发送图片**（需 `im:resource` 上传权限），但不支持发送已有本地图片。同会话多轮
+记忆默认开启：Router 在**内存**中按会话保留最近 `SEKAI_FEISHU_CONTEXT_TURNS`
+轮（默认 8，0 关闭），进程重启清空、不落盘；其余后续方向见设计文档 §12。

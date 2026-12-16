@@ -1,0 +1,10 @@
+{
+  "id": "example",
+  "version": "0.1.0",
+  "sdk_version": 1,
+  "entry": "sekai-plugin-example",
+  "scope": "application",
+  "permissions": ["tools", "model", "panels", "events", "services"],
+  "provides": [{"id": "example-status", "version": 1, "capabilities": ["status"]}],
+  "config": {"label": "Example"}
+}

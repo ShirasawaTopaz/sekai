@@ -17,34 +17,71 @@ jobs:
             platform: linux-x64
           - os: windows-latest
             platform: windows-x64
+          - os: macos-15
+            platform: macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Verify tag and build
         shell: bash
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "sekai-router") | .version')
           test "$GITHUB_REF_NAME" = "v$version"
           cargo test --workspace --locked
-          cargo build --locked --release -p sekai-router -p sekai-worker
+          cargo build --locked --release -p sekai-router -p sekai-worker -p sekai-agent
           cargo build --locked --release -p sekai-worker --features uart-bridge --bin stm32-bridge
-      - name: Archive Linux binaries
-        if: runner.os == 'Linux'
+      - name: Archive Unix binaries
+        if: runner.os != 'Windows'
         shell: bash
         run: |
-          tar -czf "sekai-$GITHUB_REF_NAME-linux-x64.tar.gz" -C target/release sekai-router sekai-worker stm32-bridge
+          tar -czf "sekai-$GITHUB_REF_NAME-${{ matrix.platform }}.tar.gz" -C target/release sekai-agent sekai-router sekai-worker stm32-bridge
       - name: Archive Windows binaries
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $tar = Join-Path $env:WINDIR 'System32/tar.exe'
-          & $tar --format zip -cf "sekai-$env:GITHUB_REF_NAME-windows-x64.zip" -C target/release sekai-router.exe sekai-worker.exe stm32-bridge.exe
+          & $tar --format zip -cf "sekai-$env:GITHUB_REF_NAME-windows-x64.zip" -C target/release sekai-agent.exe sekai-router.exe sekai-worker.exe stm32-bridge.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package DSH compatibility
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          tar -czf "sekai-$GITHUB_REF_NAME-dsh-compat.tar.gz" plugins/sekai-dsh scripts/install-dsh-plugin.mjs docs/sekai-dsh-plugin.md docs/sekai-agent-migration.md
+      - name: Verify extracted package
+        shell: bash
+        run: |
+          mkdir -p target/package-smoke
+          case "${{ runner.os }}" in
+            Windows) unzip -q "sekai-$GITHUB_REF_NAME-${{ matrix.platform }}.zip" -d target/package-smoke;;
+            *) tar -xf "sekai-$GITHUB_REF_NAME-${{ matrix.platform }}.tar.gz" -C target/package-smoke;;
+          esac
+          sdk_fixture=$(mktemp -d)
+          trap 'rm -rf "$sdk_fixture"' EXIT
+          mkdir -p "$sdk_fixture/examples" "$sdk_fixture/crate"
+          cp -R examples/sekai-plugin "$sdk_fixture/examples/"
+          cp -R crate/sekai-sdk "$sdk_fixture/crate/"
+          cargo build --locked --manifest-path "$sdk_fixture/examples/sekai-plugin/Cargo.toml" --target-dir target/sekai-plugin-example
+          SEKAI_TEST_BIN=target/package-smoke SEKAI_TEST_CLEAN_ENV=1 node --test scripts/sekai-agent-workers.test.mjs scripts/sekai-agent-plugins.test.mjs
+      - name: Verify live model with the packaged CLI
+        if: ${{ runner.os == 'Linux' && env.DEEPSEEK_API_KEY != '' }}
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        shell: bash
+        run: |
+          mkdir -p target/live-model-smoke
+          output=$(target/package-smoke/sekai-agent run --workspace target/live-model-smoke 'Respond with the word Sekai.')
+          test -n "$output"
       - uses: actions/upload-artifact@v4
         with:
           name: binaries-${{ matrix.platform }}
-          path: sekai-${{ github.ref_name }}-${{ matrix.platform }}.*
+          path: |
+            sekai-${{ github.ref_name }}-${{ matrix.platform }}.*
+            sekai-${{ github.ref_name }}-dsh-compat.tar.gz
           if-no-files-found: error
 
   draft:

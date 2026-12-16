@@ -23,7 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use sekai_router::agent::{AgentConfig, ContextPolicy};
-use sekai_router::config::LinkMode;
+use sekai_router::config::{ImageConfig, LinkMode};
 use sekai_router::control::CommandRequest;
 use sekai_router::feishu::{self, FeishuOptions};
 use sekai_router::gateway::{CommandReceipt, GatewayError, GatewayHandle, WorkerGateway};
@@ -31,6 +31,7 @@ use sekai_router::json::Json;
 use sekai_router::llm::{ChatClient, ChatRequest, ChatResponse, LlmError, Role, ToolCall, Usage};
 use sekai_router::pbbp::{Frame, METHOD_DATA};
 use sekai_router::prompt_server::PromptCore;
+use sekai_router::sha1::base64_encode;
 use sekai_router::tools::Policy;
 use sekai_router::trace::TraceWriter;
 use sekai_router::worker::WorkerInfo;
@@ -40,18 +41,23 @@ use sekai_router::ws::accept_key;
 // 回复文案（`feishu.rs` 私有常量，逐字复刻）
 // ---------------------------------------------------------------------------
 
-const ACK_TEXT: &str = "已收到，正在处理…";
+const ACK_TEXT: &str = "正在处理。可回复原请求发送 /status 查看进度，或 /cancel 取消。";
 const DENIED_TEXT: &str = "未授权：本机器人未向你开放";
 const RATE_TEXT: &str = "请求过于频繁，请稍后再试";
 const NON_TEXT_TEXT: &str = "V1 仅支持文本消息";
-const USAGE_TEXT: &str = "直接发文本，或 /status /cancel";
+const USAGE_TEXT: &str = "直接发送请求，或用 /help 查看用法。";
 const TOO_LONG_TEXT: &str = "消息过长：请控制在 8192 字节以内";
-const BUSY_CHAT_TEXT: &str = "上一条还在处理中，可发送 /cancel 中止";
+const IMAGE_DISABLED_TEXT: &str = "当前未启用图片读取功能";
+const BUSY_CHAT_TEXT: &str = "此会话已有任务在处理。本次请求未接收，请在上一条结束后重发。";
 const CANCEL_OK_TEXT: &str = "已请求取消";
 const CANCEL_IDLE_TEXT: &str = "当前没有运行中的任务";
 
 /// mock chat 的最终回答文本。
 const ANSWER: &str = "答案";
+
+/// 假图片生成结果（只需 PNG 魔数，供上传/格式嗅探断言）。
+const TINY_PNG: &[u8] = b"\x89PNG\r\n\x1a\nsekai-mock-image";
+const IMAGE_KEY: &str = "img_test_1";
 
 // ---------------------------------------------------------------------------
 // 进程内替身：chat 客户端 / Worker 网关
@@ -203,6 +209,29 @@ fn event_json(
     } else {
         String::from("{}")
     };
+    event_json_full(
+        event_id,
+        chat_type,
+        chat_id,
+        message_id,
+        message_type,
+        &content,
+        mentions,
+        "",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn event_json_full(
+    event_id: &str,
+    chat_type: &str,
+    chat_id: &str,
+    message_id: &str,
+    message_type: &str,
+    content: &str,
+    mentions: &[&str],
+    parent_id: &str,
+) -> Vec<u8> {
     let mention_items: Vec<Json> = mentions
         .iter()
         .map(|key| {
@@ -252,7 +281,7 @@ fn event_json(
                     Json::object(vec![
                         ("message_id", Json::string(message_id)),
                         ("root_id", Json::string("")),
-                        ("parent_id", Json::string("")),
+                        ("parent_id", Json::string(parent_id)),
                         ("create_time", Json::string("1700000000000")),
                         ("chat_id", Json::string(chat_id)),
                         ("chat_type", Json::string(chat_type)),
@@ -265,6 +294,97 @@ fn event_json(
         ),
     ]);
     root.to_compact_string().into_bytes()
+}
+
+fn image_event(
+    event_id: &str,
+    chat_type: &str,
+    chat_id: &str,
+    message_id: &str,
+    image_key: &str,
+) -> Frame {
+    let content = Json::object(vec![("image_key", Json::string(image_key))]).to_compact_string();
+    data_frame(
+        message_id,
+        event_json_full(
+            event_id,
+            chat_type,
+            chat_id,
+            message_id,
+            "image",
+            &content,
+            &[],
+            "",
+        ),
+        1,
+        0,
+    )
+}
+
+fn post_event(
+    event_id: &str,
+    chat_id: &str,
+    message_id: &str,
+    text: &str,
+    image_key: &str,
+) -> Frame {
+    let content = Json::object(vec![
+        ("title", Json::string("")),
+        (
+            "content",
+            Json::array(vec![Json::array(vec![
+                Json::object(vec![
+                    ("tag", Json::string("text")),
+                    ("text", Json::string(text)),
+                ]),
+                Json::object(vec![
+                    ("tag", Json::string("img")),
+                    ("image_key", Json::string(image_key)),
+                ]),
+            ])]),
+        ),
+    ])
+    .to_compact_string();
+    data_frame(
+        message_id,
+        event_json_full(
+            event_id,
+            "p2p",
+            chat_id,
+            message_id,
+            "post",
+            &content,
+            &[],
+            "",
+        ),
+        1,
+        0,
+    )
+}
+
+fn reply_text_event(
+    event_id: &str,
+    chat_id: &str,
+    message_id: &str,
+    parent_id: &str,
+    text: &str,
+) -> Frame {
+    let content = Json::object(vec![("text", Json::string(text))]).to_compact_string();
+    data_frame(
+        message_id,
+        event_json_full(
+            event_id,
+            "p2p",
+            chat_id,
+            message_id,
+            "text",
+            &content,
+            &[],
+            parent_id,
+        ),
+        1,
+        0,
+    )
 }
 
 /// 构造一条事件 DATA 帧（`sum`/`seq` 分片头按需附加）。
@@ -314,21 +434,46 @@ fn text_event(
 enum Recorded {
     /// `POST /open-apis/im/v1/messages?receive_id_type=chat_id`（提示/ack）。
     Sent { chat_id: String, text: String },
-    /// `POST /open-apis/im/v1/messages/{message_id}/reply`（答案）。
+    /// `POST /open-apis/im/v1/messages/{message_id}/reply`（文本答案）。
     Replied { message_id: String, text: String },
+    /// `POST /open-apis/im/v1/messages/{message_id}/reply`（图片消息）。
+    RepliedImage {
+        message_id: String,
+        image_key: String,
+    },
+    /// `POST /open-apis/im/v1/images`（multipart 上传）。
+    UploadedImage {
+        content_type: String,
+        authorization: String,
+        body: Vec<u8>,
+    },
+    /// `POST /images/generations`（图像生成请求）。
+    ImageGenerated {
+        model: String,
+        prompt: String,
+        authorization: String,
+    },
+    /// `GET /open-apis/im/v1/messages/{id}/resources/{key}?type=image`（图片下载）。
+    DownloadedImage {
+        message_id: String,
+        image_key: String,
+        authorization: String,
+    },
+    /// `GET /open-apis/im/v1/messages/{id}`（引用消息查询）。
+    FetchedMessage { message_id: String },
 }
 
 fn sent(record: &Recorded) -> Option<(&str, &str)> {
     match record {
         Recorded::Sent { chat_id, text } => Some((chat_id.as_str(), text.as_str())),
-        Recorded::Replied { .. } => None,
+        _ => None,
     }
 }
 
 fn replied(record: &Recorded) -> Option<(&str, &str)> {
     match record {
         Recorded::Replied { message_id, text } => Some((message_id.as_str(), text.as_str())),
-        Recorded::Sent { .. } => None,
+        _ => None,
     }
 }
 
@@ -340,6 +485,12 @@ struct HttpContext {
     endpoint_count: Arc<AtomicUsize>,
     /// 发送/回复记录出口。
     records: mpsc::Sender<Recorded>,
+    /// 置位后 `/images/generations` 返回 HTTP 500 错误。
+    image_fail: Arc<AtomicBool>,
+    /// 置位后 `/open-apis/im/v1/images` 返回权限错误。
+    upload_fail: Arc<AtomicBool>,
+    /// 置位后资源下载返回权限错误。
+    download_fail: Arc<AtomicBool>,
 }
 
 fn find_header_end(bytes: &[u8]) -> Option<usize> {
@@ -347,7 +498,7 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
 }
 
 /// 读一个 HTTP/1.1 请求（请求行 + headers + Content-Length body）。
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String, Vec<u8>)> {
     let mut raw: Vec<u8> = Vec::new();
     let header_end = loop {
         if let Some(index) = find_header_end(&raw) {
@@ -384,13 +535,27 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
         }
     }
     body.truncate(content_length);
-    Some((method, path, body))
+    Some((method, path, head, body))
+}
+
+/// 从请求头文本取某个 header 的值（大小写不敏感）。
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.split("\r\n").skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
 }
 
 /// 回 JSON 响应并优雅关闭连接（客户端会一直读到 EOF）。
 fn respond_json(stream: &mut TcpStream, body: &str) {
+    respond_json_status(stream, 200, body);
+}
+
+/// 指定状态码回 JSON 响应。
+fn respond_json_status(stream: &mut TcpStream, status: u16, body: &str) {
+    let reason = if status == 200 { "OK" } else { "Error" };
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
@@ -398,6 +563,27 @@ fn respond_json(stream: &mut TcpStream, body: &str) {
     let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Write);
     // 读掉客户端剩余字节直到 EOF：避免 Windows 上未读数据触发 RST 丢掉响应。
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut sink = [0u8; 256];
+    loop {
+        match stream.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// 回原始字节响应（图片资源下载）。
+fn respond_bytes(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
+    let reason = if status == 200 { "OK" } else { "Error" };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let mut sink = [0u8; 256];
     loop {
@@ -426,9 +612,17 @@ fn reply_message_id(path: &str) -> Option<&str> {
     (tail == "reply" && !message_id.is_empty()).then_some(message_id)
 }
 
+/// 图片资源下载路径 → (message_id, image_key)。
+fn resource_download_path(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/open-apis/im/v1/messages/")?;
+    let rest = rest.strip_suffix("?type=image")?;
+    let (message_id, image_key) = rest.split_once("/resources/")?;
+    (!message_id.is_empty() && !image_key.is_empty()).then_some((message_id, image_key))
+}
+
 fn handle_http(mut stream: TcpStream, context: Arc<HttpContext>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let Some((_method, path, body)) = read_http_request(&mut stream) else {
+    let Some((_method, path, headers, body)) = read_http_request(&mut stream) else {
         return;
     };
     if path == "/callback/ws/endpoint" {
@@ -447,6 +641,53 @@ fn handle_http(mut stream: TcpStream, context: Arc<HttpContext>) {
         );
         return;
     }
+    if path == "/images/generations" {
+        assert_eq!(_method, "POST");
+        let parsed = Json::parse(std::str::from_utf8(&body).unwrap_or_default()).ok();
+        let model = parsed
+            .as_ref()
+            .and_then(|root| root.get("model"))
+            .and_then(Json::as_str)
+            .unwrap_or_default();
+        let prompt = parsed
+            .as_ref()
+            .and_then(|root| root.get("prompt"))
+            .and_then(Json::as_str)
+            .unwrap_or_default();
+        let authorization = header_value(&headers, "authorization").unwrap_or_default();
+        let _ = context.records.send(Recorded::ImageGenerated {
+            model: String::from(model),
+            prompt: String::from(prompt),
+            authorization: String::from(authorization),
+        });
+        if context.image_fail.load(Ordering::SeqCst) {
+            respond_json_status(&mut stream, 500, r#"{"error":{"message":"provider down"}}"#);
+        } else {
+            let response = format!(
+                r#"{{"created":1700000000,"data":[{{"b64_json":"{}"}}]}}"#,
+                base64_encode(TINY_PNG)
+            );
+            respond_json(&mut stream, &response);
+        }
+        return;
+    }
+    if path == "/open-apis/im/v1/images" {
+        assert_eq!(_method, "POST");
+        let content_type = header_value(&headers, "content-type").unwrap_or_default();
+        let authorization = header_value(&headers, "authorization").unwrap_or_default();
+        let _ = context.records.send(Recorded::UploadedImage {
+            content_type: String::from(content_type),
+            authorization: String::from(authorization),
+            body: body.clone(),
+        });
+        if context.upload_fail.load(Ordering::SeqCst) {
+            respond_json_status(&mut stream, 403, r#"{"code":193002,"msg":"no permission"}"#);
+        } else {
+            let response = format!(r#"{{"code":0,"data":{{"image_key":"{}"}}}}"#, IMAGE_KEY);
+            respond_json(&mut stream, &response);
+        }
+        return;
+    }
     if path.starts_with("/open-apis/calendar/v4/calendars/cal-test/events?") {
         assert_eq!(_method, "POST");
         assert!(path.contains("idempotency_key="));
@@ -460,14 +701,78 @@ fn handle_http(mut stream: TcpStream, context: Arc<HttpContext>) {
         );
         return;
     }
+    if let Some((message_id, image_key)) = resource_download_path(&path) {
+        assert_eq!(_method, "GET");
+        let authorization = header_value(&headers, "authorization").unwrap_or_default();
+        let _ = context.records.send(Recorded::DownloadedImage {
+            message_id: String::from(message_id),
+            image_key: String::from(image_key),
+            authorization: String::from(authorization),
+        });
+        if context.download_fail.load(Ordering::SeqCst) {
+            respond_json_status(
+                &mut stream,
+                403,
+                r#"{"code":99991672,"msg":"no permission"}"#,
+            );
+        } else {
+            respond_bytes(&mut stream, 200, "image/png", TINY_PNG);
+        }
+        return;
+    }
+    if _method == "GET"
+        && let Some(rest) = path.strip_prefix("/open-apis/im/v1/messages/")
+        && !rest.contains('/')
+    {
+        let message_id = String::from(rest);
+        let _ = context.records.send(Recorded::FetchedMessage {
+            message_id: message_id.clone(),
+        });
+        let response = if message_id == "om-parent-img" {
+            r#"{"code":0,"data":{"items":[{"message_id":"om-parent-img","msg_type":"image","body":{"content":"{\"image_key\":\"img_parent_1\"}"}}]}}"#
+        } else {
+            r#"{"code":0,"data":{"items":[]}}"#
+        };
+        respond_json(&mut stream, response);
+        return;
+    }
     if let Some(message_id) = reply_message_id(&path) {
-        if let Some(text) = body_content_text(&body) {
+        let parsed = Json::parse(std::str::from_utf8(&body).unwrap_or_default()).ok();
+        let is_image = parsed
+            .as_ref()
+            .and_then(|root| root.get("msg_type"))
+            .and_then(Json::as_str)
+            == Some("image");
+        if is_image {
+            let image_key = parsed
+                .as_ref()
+                .and_then(|root| root.get("content"))
+                .and_then(Json::as_str)
+                .and_then(|content| Json::parse(content).ok())
+                .and_then(|inner| {
+                    inner
+                        .get("image_key")
+                        .and_then(Json::as_str)
+                        .map(str::to_string)
+                });
+            if let Some(image_key) = image_key {
+                let _ = context.records.send(Recorded::RepliedImage {
+                    message_id: String::from(message_id),
+                    image_key,
+                });
+            }
+        } else if let Some(text) = body_content_text(&body) {
             let _ = context.records.send(Recorded::Replied {
                 message_id: String::from(message_id),
                 text,
             });
         }
-        respond_json(&mut stream, r#"{"code":0,"data":{}}"#);
+        let response = if message_id == "om-undelivered" {
+            r#"{"code":230001,"msg":"failed to send"}"#
+        } else {
+            r#"{"code":0,"data":{}}"#
+        };
+        respond_json(&mut stream, response);
         return;
     }
     if path.starts_with("/open-apis/im/v1/messages") {
@@ -710,6 +1015,9 @@ struct MockFeishu {
     accept_count: Arc<AtomicUsize>,
     endpoint_count: Arc<AtomicUsize>,
     ack_count: Arc<AtomicUsize>,
+    image_fail: Arc<AtomicBool>,
+    upload_fail: Arc<AtomicBool>,
+    download_fail: Arc<AtomicBool>,
     records: mpsc::Receiver<Recorded>,
     /// 保持记录通道发送端存活（否则接收端可能看到 Disconnected）。
     #[allow(dead_code)]
@@ -735,12 +1043,18 @@ impl MockFeishu {
         let endpoint_count = Arc::new(AtomicUsize::new(0));
         let accept_count = Arc::new(AtomicUsize::new(0));
         let ack_count = Arc::new(AtomicUsize::new(0));
+        let image_fail = Arc::new(AtomicBool::new(false));
+        let upload_fail = Arc::new(AtomicBool::new(false));
+        let download_fail = Arc::new(AtomicBool::new(false));
         let writer: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
 
         let http_context = Arc::new(HttpContext {
             ws_port,
             endpoint_count: Arc::clone(&endpoint_count),
             records: records_tx.clone(),
+            image_fail: Arc::clone(&image_fail),
+            upload_fail: Arc::clone(&upload_fail),
+            download_fail: Arc::clone(&download_fail),
         });
         let http_thread = {
             let stop = Arc::clone(&stop);
@@ -763,6 +1077,9 @@ impl MockFeishu {
             accept_count,
             endpoint_count,
             ack_count,
+            image_fail,
+            upload_fail,
+            download_fail,
             records: records_rx,
             keepalive: records_tx,
             http_thread: Some(http_thread),
@@ -802,6 +1119,21 @@ impl MockFeishu {
 
     fn ack_frames(&self) -> usize {
         self.ack_count.load(Ordering::SeqCst)
+    }
+
+    /// 让 `/images/generations` 返回 HTTP 500（模拟图像服务失败）。
+    fn fail_image_generation(&self) {
+        self.image_fail.store(true, Ordering::SeqCst);
+    }
+
+    /// 让 `/open-apis/im/v1/images` 返回权限错误（模拟上传失败）。
+    fn fail_image_upload(&self) {
+        self.upload_fail.store(true, Ordering::SeqCst);
+    }
+
+    /// 让消息资源下载返回权限错误（模拟图片读取失败）。
+    fn fail_image_download(&self) {
+        self.download_fail.store(true, Ordering::SeqCst);
     }
 
     /// 推一条 pbbp2 事件帧（编码后作为一条 WS 二进制消息）。
@@ -902,21 +1234,23 @@ impl MockFeishu {
         );
     }
 
-    /// 等一条「发送到 `chat_id` 且文本包含 `needle`」的提示，返回整段文本。
-    fn expect_sent_containing(&self, chat_id: &str, needle: &str, timeout: Duration) -> String {
-        let what = format!("发送到 {chat_id} 且包含 {needle:?} 的提示");
+    fn expect_replied_containing(
+        &self,
+        message_id: &str,
+        needle: &str,
+        timeout: Duration,
+    ) -> String {
+        let what = format!("回复 {message_id} 且包含 {needle:?} 的提示");
         let record = self.wait_record(
             timeout,
             |record| {
-                sent(record)
-                    .map(|(id, text)| id == chat_id && text.contains(needle))
-                    .unwrap_or(false)
+                replied(record).is_some_and(|(id, text)| id == message_id && text.contains(needle))
             },
             &what,
         );
         match record {
-            Recorded::Sent { text, .. } => text,
-            Recorded::Replied { .. } => unreachable!("谓词只接受 Sent"),
+            Recorded::Replied { text, .. } => text,
+            other => unreachable!("谓词只接受 Replied：{other:?}"),
         }
     }
 
@@ -965,24 +1299,24 @@ struct FeishuHandle {
 impl FeishuHandle {
     /// 以给定 chat/网关起 `feishu::run`（gateway 同时注入 PromptCore，供
     /// `run_prompt` 查 Worker 快照，并用于 `/status` 的在线列表）。
-    fn start(chat: TestChat, options: FeishuOptions) -> Self {
+    fn start<C: ChatClient + Clone + Send + 'static>(chat: C, options: FeishuOptions) -> Self {
         Self::start_with_policy(chat, options, policy()).0
     }
 
-    fn start_with_policy(
-        chat: TestChat,
+    fn start_with_policy<C: ChatClient + Clone + Send + 'static>(
+        chat: C,
         options: FeishuOptions,
         policy: Policy,
-    ) -> (Self, Arc<PromptCore<TestChat>>) {
+    ) -> (Self, Arc<PromptCore<C>>) {
         Self::start_with_ingress(chat, options, policy, |_| {})
     }
 
-    fn start_with_ingress(
-        chat: TestChat,
+    fn start_with_ingress<C: ChatClient + Clone + Send + 'static>(
+        chat: C,
         options: FeishuOptions,
         policy: Policy,
-        start_ingress: impl FnOnce(Arc<PromptCore<TestChat>>) + Send + 'static,
-    ) -> (Self, Arc<PromptCore<TestChat>>) {
+        start_ingress: impl FnOnce(Arc<PromptCore<C>>) + Send + 'static,
+    ) -> (Self, Arc<PromptCore<C>>) {
         let core = Arc::new(PromptCore::new(
             chat,
             policy,
@@ -1032,11 +1366,14 @@ fn feishu_options(mock: &MockFeishu) -> FeishuOptions {
         allow_users: Vec::new(),
         allow_chats: Vec::new(),
         task_admin: None,
+        reminder_file: None,
         ack: true,
         max_steps: Some(4),
         context_turns: 8,
+        image_input: false,
         link: LinkMode::Tcp,
         http_timeout: Duration::from_secs(3),
+        image: None,
     }
 }
 
@@ -1047,6 +1384,97 @@ fn start_allowed(mock: &MockFeishu, chat: TestChat) -> FeishuHandle {
     let handle = FeishuHandle::start(chat, options);
     mock.wait_connected(1, Duration::from_secs(3));
     handle
+}
+
+/// 已启用入站图片读取的飞书运行参数（关闭 ack 以便断言直接回复）。
+fn image_input_options(mock: &MockFeishu) -> FeishuOptions {
+    let mut options = feishu_options(mock);
+    options.allow_users = vec![String::from("ou_1")];
+    options.image_input = true;
+    options.ack = false;
+    options
+}
+
+#[test]
+fn private_reminders_restore_and_deliver_once() {
+    let dir = std::env::temp_dir().join(format!(
+        "sekai-feishu-reminders-{}-{:?}",
+        std::process::id(),
+        thread::current().id()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("reminders.json");
+    let configure = |mock: &MockFeishu| {
+        let mut options = feishu_options(mock);
+        options.app_id = "cli_x".into();
+        options.allow_users = vec!["ou_1".into()];
+        options.reminder_file = Some(path.clone());
+        options
+    };
+    let command = |mock: &MockFeishu, id: &str, chat_type: &str, text: &str| {
+        let mentions: &[&str] = if chat_type == "group" {
+            &["@_bot"]
+        } else {
+            &[]
+        };
+        let payload = event_json(id, chat_type, "oc_1", id, "text", text, mentions);
+        mock.push_event(data_frame(id, payload, 1, 0));
+        match mock.next_record(Duration::from_secs(3)) {
+            Recorded::Replied { message_id, text } if message_id == id => text,
+            other => panic!("expected reminder reply, got {other:?}"),
+        }
+    };
+
+    let mock = MockFeishu::start();
+    let chat = TestChat::instant();
+    let requests = chat.request_log();
+    let handle = FeishuHandle::start(chat, configure(&mock));
+    mock.wait_connected(1, Duration::from_secs(3));
+    assert!(command(&mock, "group", "group", "@_bot /remind 10m 提醒").contains("请在机器人私聊"));
+    assert!(!path.exists());
+    assert!(command(&mock, "keep", "p2p", "10 分钟后提醒我准备评审").contains("#1"));
+    assert!(command(&mock, "drop", "p2p", "/remind 10m 取消这条").contains("#2"));
+    assert!(command(&mock, "cancel", "p2p", "/remind cancel 2").contains("已取消"));
+    assert!(command(&mock, "move", "p2p", "/remind move 1 2099-12-01 14:00").contains("#1"));
+    let list = command(&mock, "list", "p2p", "/remind list");
+    assert!(list.contains("准备评审"));
+    assert!(list.contains("2099-12-01 14:00"));
+    assert!(!list.contains("取消这条"));
+    assert!(requests.lock().unwrap().is_empty());
+    assert_eq!(handle.stop(), 0);
+    drop(mock);
+
+    // Simulate both deadlines passing while Router was stopped.
+    let mut saved = Json::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut entries = saved.get("reminders").unwrap().as_array().unwrap().to_vec();
+    for entry in &mut entries {
+        entry.set("at", Json::num(1_796_104_800 - 365 * 86_400));
+    }
+    saved.set("reminders", Json::array(entries));
+    std::fs::write(&path, saved.to_compact_string()).unwrap();
+    let mock = MockFeishu::start();
+    let handle = FeishuHandle::start(TestChat::instant(), configure(&mock));
+    mock.wait_connected(1, Duration::from_secs(3));
+    mock.wait_record(
+        Duration::from_secs(3),
+        |record| {
+            matches!(record, Recorded::Sent {chat_id, text}
+            if chat_id == "oc_1" && text.contains("日程提醒") && text.contains("准备评审"))
+        },
+        "persisted reminder",
+    );
+    mock.assert_no_record(Duration::from_millis(1100));
+    assert_eq!(handle.stop(), 0);
+    drop(mock);
+
+    let mock = MockFeishu::start();
+    let handle = FeishuHandle::start(TestChat::instant(), configure(&mock));
+    mock.wait_connected(1, Duration::from_secs(3));
+    assert!(command(&mock, "check", "p2p", "/remind list").contains("当前没有待发送提醒"));
+    mock.assert_no_record(Duration::from_millis(1100));
+    assert_eq!(handle.stop(), 0);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
 }
 
 #[test]
@@ -1223,6 +1651,18 @@ impl ChatClient for CalendarChat {
                 .iter()
                 .any(|tool| tool.name == "feishu_event_create")
         );
+        assert!(
+            !request
+                .tools
+                .iter()
+                .any(|tool| tool.name == "generate_image"),
+            "未配置图像生成时不应注入 generate_image"
+        );
+        let system = request.messages[0].content.as_deref().unwrap_or_default();
+        assert!(
+            !system.contains("图片生成（飞书画图）"),
+            "未配置图像生成时不应追加绘图提示：{system}"
+        );
         let tool_result = request
             .messages
             .iter()
@@ -1286,7 +1726,6 @@ fn creates_calendar_event_over_rest_without_online_worker() {
         "om-calendar",
         "创建周会",
     ));
-    mock.expect_sent("oc_1", ACK_TEXT, Duration::from_secs(3));
     let record = mock.wait_record(
         Duration::from_secs(3),
         |record| {
@@ -1324,7 +1763,7 @@ fn unauthorized_message_denied_once_per_minute() {
 }
 
 // ---------------------------------------------------------------------------
-// 测试 2：放行的 p2p 消息 → 先 ack 提示，再回复答案
+// 测试 2：快速完成的 p2p 消息直接回复答案
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1334,20 +1773,9 @@ fn allowed_p2p_message_answers() {
 
     mock.push_event(text_event("ev-1", "p2p", "oc_1", "om_1", "你好"));
 
-    match mock.next_record(Duration::from_secs(3)) {
-        Recorded::Sent { chat_id, text } => {
-            assert_eq!(chat_id, "oc_1");
-            assert_eq!(text, ACK_TEXT);
-        }
-        other => panic!("第一条应为 ack 提示，实际：{other:?}"),
-    }
-    match mock.next_record(Duration::from_secs(3)) {
-        Recorded::Replied { message_id, text } => {
-            assert_eq!(message_id, "om_1");
-            assert_eq!(text, ANSWER);
-        }
-        other => panic!("第二条应为答案回复，实际：{other:?}"),
-    }
+    let record = mock.next_record(Duration::from_secs(3));
+    assert_eq!(replied(&record), Some(("om_1", ANSWER)));
+    mock.assert_no_record(Duration::from_millis(100));
 
     drop(handle);
 }
@@ -1376,10 +1804,19 @@ fn non_text_empty_and_too_long_hints() {
     let mock = MockFeishu::start();
     let handle = start_allowed(&mock, TestChat::instant());
 
-    // 非文本消息（image）：V1 仅支持文本。
+    // 图片消息默认（SEKAI_FEISHU_IMAGE_INPUT 未启用）：回复未启用提示。
     mock.push_event(data_frame(
         "om-img",
         event_json("ev-img", "p2p", "oc_1", "om-img", "image", "", &[]),
+        1,
+        0,
+    ));
+    mock.expect_sent("oc_1", IMAGE_DISABLED_TEXT, Duration::from_secs(3));
+
+    // 其它非文本类型仍回复「V1 仅支持文本消息」。
+    mock.push_event(data_frame(
+        "om-file",
+        event_json("ev-file", "p2p", "oc_1", "om-file", "file", "{}", &[]),
         1,
         0,
     ));
@@ -1394,6 +1831,183 @@ fn non_text_empty_and_too_long_hints() {
     mock.push_event(text_event("ev-long", "p2p", "oc_1", "om-long", &long_text));
     mock.expect_sent("oc_1", TOO_LONG_TEXT, Duration::from_secs(3));
 
+    drop(handle);
+}
+
+// ---------------------------------------------------------------------------
+// 入站图片读取（SEKAI_FEISHU_IMAGE_INPUT=on）：下载 → 多模态 → 历史占位
+// ---------------------------------------------------------------------------
+
+#[test]
+fn image_message_downloads_and_sends_multimodal_to_chat() {
+    let mock = MockFeishu::start();
+    let chat = TestChat::instant();
+    let log = chat.request_log();
+    let handle = FeishuHandle::start(chat, image_input_options(&mock));
+    mock.wait_connected(1, Duration::from_secs(3));
+
+    mock.push_event(image_event(
+        "ev-img-in",
+        "p2p",
+        "oc_1",
+        "om-img-in",
+        "img_in_1",
+    ));
+    match mock.next_record(Duration::from_secs(3)) {
+        Recorded::DownloadedImage {
+            message_id,
+            image_key,
+            authorization,
+        } => {
+            assert_eq!(message_id, "om-img-in");
+            assert_eq!(image_key, "img_in_1");
+            assert_eq!(authorization, "Bearer t-test");
+        }
+        other => panic!("首条应为图片下载，实际：{other:?}"),
+    }
+    let reply = mock.expect_replied_containing("om-img-in", ANSWER, Duration::from_secs(3));
+    assert_eq!(reply, ANSWER);
+    wait_chat_idle();
+
+    {
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        let user = request.messages.last().unwrap();
+        assert_eq!(user.role, Role::User);
+        assert_eq!(user.content.as_deref(), Some("请查看并分析我发送的图片。"));
+        assert_eq!(user.images.len(), 1);
+        assert_eq!(user.images[0].mime, "image/png");
+        assert_eq!(user.images[0].bytes, TINY_PNG);
+        let system = request.messages[0].content.as_deref().unwrap();
+        assert!(system.contains("用户图片输入"), "{system}");
+    }
+
+    // 下一轮纯文本：历史只保留图片占位，不把图片再次发给模型。
+    mock.push_event(text_event("ev-next", "p2p", "oc_1", "om-next", "继续"));
+    mock.expect_replied("om-next", ANSWER, Duration::from_secs(3));
+    wait_chat_idle();
+    {
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let second = &requests[1];
+        let users: Vec<_> = second
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .collect();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0].content.as_deref(), Some("[用户发送了 1 张图片]"));
+        assert!(users[0].images.is_empty());
+        assert_eq!(users[1].content.as_deref(), Some("继续"));
+        assert!(users[1].images.is_empty());
+        let system = second.messages[0].content.as_deref().unwrap();
+        assert!(!system.contains("用户图片输入"), "{system}");
+    }
+    drop(handle);
+}
+
+#[test]
+fn post_message_with_text_and_image_is_processed() {
+    let mock = MockFeishu::start();
+    let chat = TestChat::instant();
+    let log = chat.request_log();
+    let handle = FeishuHandle::start(chat, image_input_options(&mock));
+    mock.wait_connected(1, Duration::from_secs(3));
+
+    mock.push_event(post_event(
+        "ev-post",
+        "oc_1",
+        "om-post",
+        "描述这张图",
+        "img_post_1",
+    ));
+    match mock.next_record(Duration::from_secs(3)) {
+        Recorded::DownloadedImage { image_key, .. } => assert_eq!(image_key, "img_post_1"),
+        other => panic!("首条应为图片下载，实际：{other:?}"),
+    }
+    mock.expect_replied("om-post", ANSWER, Duration::from_secs(3));
+    wait_chat_idle();
+
+    let requests = log.lock().unwrap();
+    let user = requests[0].messages.last().unwrap();
+    assert_eq!(user.content.as_deref(), Some("描述这张图"));
+    assert_eq!(user.images.len(), 1);
+    drop(requests);
+    drop(handle);
+}
+
+#[test]
+fn quoted_image_parent_is_fetched_and_attached() {
+    let mock = MockFeishu::start();
+    let chat = TestChat::instant();
+    let log = chat.request_log();
+    let handle = FeishuHandle::start(chat, image_input_options(&mock));
+    mock.wait_connected(1, Duration::from_secs(3));
+
+    mock.push_event(reply_text_event(
+        "ev-quote",
+        "oc_1",
+        "om-quote",
+        "om-parent-img",
+        "这张图是什么",
+    ));
+    match mock.next_record(Duration::from_secs(3)) {
+        Recorded::FetchedMessage { message_id } => assert_eq!(message_id, "om-parent-img"),
+        other => panic!("首条应为引用消息查询，实际：{other:?}"),
+    }
+    match mock.next_record(Duration::from_secs(3)) {
+        Recorded::DownloadedImage {
+            message_id,
+            image_key,
+            ..
+        } => {
+            assert_eq!(message_id, "om-parent-img");
+            assert_eq!(image_key, "img_parent_1");
+        }
+        other => panic!("第二条应为引用图片下载，实际：{other:?}"),
+    }
+    mock.expect_replied("om-quote", ANSWER, Duration::from_secs(3));
+    wait_chat_idle();
+
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let user = requests[0].messages.last().unwrap();
+    assert_eq!(user.role, Role::User);
+    assert_eq!(user.content.as_deref(), Some("这张图是什么"));
+    assert_eq!(user.images.len(), 1);
+    assert_eq!(user.images[0].bytes, TINY_PNG);
+    let system = requests[0].messages[0].content.as_deref().unwrap();
+    assert!(system.contains("用户图片输入"), "{system}");
+    drop(requests);
+    drop(handle);
+}
+
+#[test]
+fn image_download_failure_replies_and_skips_llm() {
+    let mock = MockFeishu::start();
+    mock.fail_image_download();
+    let chat = TestChat::instant();
+    let log = chat.request_log();
+    let handle = FeishuHandle::start(chat, image_input_options(&mock));
+    mock.wait_connected(1, Duration::from_secs(3));
+
+    mock.push_event(image_event(
+        "ev-img-fail",
+        "p2p",
+        "oc_1",
+        "om-img-fail",
+        "img_fail",
+    ));
+    match mock.next_record(Duration::from_secs(3)) {
+        Recorded::DownloadedImage { image_key, .. } => assert_eq!(image_key, "img_fail"),
+        other => panic!("首条应为图片下载，实际：{other:?}"),
+    }
+    let text =
+        mock.expect_replied_containing("om-img-fail", "读取图片失败", Duration::from_secs(3));
+    assert!(text.contains("99991672"), "{text}");
+    mock.assert_no_record(Duration::from_millis(100));
+    assert!(log.lock().unwrap().is_empty(), "图片读取失败不应调用 LLM");
     drop(handle);
 }
 
@@ -1454,11 +2068,8 @@ fn busy_rejected_while_running() {
     let handle = start_allowed(&mock, TestChat::slow());
 
     mock.push_event(text_event("ev-1", "p2p", "oc_1", "om-1", "第一条"));
-    mock.expect_sent("oc_1", ACK_TEXT, Duration::from_secs(3));
-
-    // 慢聊天仍在 400ms 睡眠中：第二条应立即得到忙拒提示。
     mock.push_event(text_event("ev-2", "p2p", "oc_1", "om-2", "第二条"));
-    mock.expect_sent("oc_1", BUSY_CHAT_TEXT, Duration::from_secs(3));
+    mock.expect_replied("om-2", BUSY_CHAT_TEXT, Duration::from_secs(3));
 
     drop(handle);
 }
@@ -1470,18 +2081,98 @@ fn busy_rejected_while_running() {
 #[test]
 fn cancel_idle_and_in_flight() {
     let mock = MockFeishu::start();
-    let handle = start_allowed(&mock, TestChat::slow());
+    let mut chat = TestChat::slow();
+    chat.delay = Duration::from_millis(3000);
+    let handle = start_allowed(&mock, chat);
 
     // 1）没有运行中任务时的 /cancel。
     mock.push_event(text_event("ev-c1", "p2p", "oc_1", "om-c1", "/cancel"));
-    mock.expect_sent("oc_1", CANCEL_IDLE_TEXT, Duration::from_secs(3));
+    mock.expect_replied("om-c1", CANCEL_IDLE_TEXT, Duration::from_secs(3));
 
     // 2）慢消息在途时的 /cancel。
     mock.push_event(text_event("ev-1", "p2p", "oc_1", "om-1", "慢任务"));
-    mock.expect_sent("oc_1", ACK_TEXT, Duration::from_secs(3));
+    mock.expect_replied("om-1", ACK_TEXT, Duration::from_secs(3));
     mock.push_event(text_event("ev-c2", "p2p", "oc_1", "om-c2", "/cancel"));
-    mock.expect_sent("oc_1", CANCEL_OK_TEXT, Duration::from_secs(3));
+    mock.expect_replied("om-c2", CANCEL_OK_TEXT, Duration::from_secs(3));
+    mock.expect_replied("om-1", "已取消", Duration::from_secs(3));
 
+    drop(handle);
+}
+
+#[test]
+fn group_topics_run_independently_and_only_the_owner_can_cancel() {
+    let mock = MockFeishu::start();
+    let mut chat = TestChat::slow();
+    chat.delay = Duration::from_secs(3);
+    let mut options = feishu_options(&mock);
+    options.allow_chats = vec!["oc_group".into()];
+    options.ack = false;
+    let handle = FeishuHandle::start(chat, options);
+    mock.wait_connected(1, Duration::from_secs(3));
+
+    let push = |id: &str, thread: &str, parent: &str, sender: &str, text: &str| {
+        let text = format!("@_bot {text}");
+        let payload = event_json(id, "group", "oc_group", id, "text", &text, &["@_bot"]);
+        let mut payload = Json::parse(std::str::from_utf8(&payload).unwrap()).unwrap();
+        let mut event = payload.get("event").unwrap().clone();
+        let mut message = event.get("message").unwrap().clone();
+        message
+            .set("thread_id", Json::string(thread))
+            .set("parent_id", Json::string(parent));
+        let mut user = event.get("sender").unwrap().clone();
+        user.set(
+            "sender_id",
+            Json::object(vec![("open_id", Json::string(sender))]),
+        );
+        event.set("message", message).set("sender", user);
+        payload.set("event", event);
+        mock.push_event(data_frame(
+            id,
+            payload.to_compact_string().into_bytes(),
+            1,
+            0,
+        ));
+    };
+    let timeout = Duration::from_secs(4);
+    push("om-a", "omt-a", "", "ou_1", "任务 A");
+    push("om-b", "omt-b", "", "ou_2", "任务 B");
+    push("om-status", "omt-b", "om-b", "ou_2", "/status");
+    mock.expect_replied_containing("om-status", "正在处理，已等待", timeout);
+    push("om-denied", "omt-a", "om-a", "ou_2", "/cancel");
+    mock.expect_replied("om-denied", "只有任务发起人可以取消。", timeout);
+    push("om-cancel", "omt-a", "om-a", "ou_1", "/cancel");
+    mock.expect_replied("om-cancel", CANCEL_OK_TEXT, timeout);
+
+    let first = mock.next_record(timeout);
+    let second = mock.next_record(timeout);
+    let mut terminal = [replied(&first).unwrap(), replied(&second).unwrap()];
+    terminal.sort_unstable();
+    assert_eq!(terminal, [("om-a", "已取消"), ("om-b", ANSWER)]);
+    drop(handle);
+}
+
+#[test]
+fn failed_reply_can_be_recovered_without_executing_again() {
+    let mock = MockFeishu::start();
+    let chat = TestChat::instant();
+    let calls = chat.request_log();
+    let handle = start_allowed(&mock, chat);
+    let timeout = Duration::from_secs(3);
+
+    mock.push_event(text_event(
+        "ev-1",
+        "p2p",
+        "oc_1",
+        "om-undelivered",
+        "查状态",
+    ));
+    mock.expect_replied("om-undelivered", ANSWER, timeout);
+    wait_chat_idle();
+    mock.push_event(text_event("ev-2", "p2p", "oc_1", "om-status", "/status"));
+    mock.expect_replied_containing("om-status", "回复发送失败", timeout);
+    mock.push_event(text_event("ev-3", "p2p", "oc_1", "om-result", "/result"));
+    mock.expect_replied("om-result", ANSWER, timeout);
+    assert_eq!(calls.lock().unwrap().len(), 1);
     drop(handle);
 }
 
@@ -1495,13 +2186,15 @@ fn status_line() {
     let handle = start_allowed(&mock, TestChat::instant());
 
     mock.push_event(text_event("ev-st", "p2p", "oc_1", "om-st", "/status"));
-    let text = mock.expect_sent_containing("oc_1", "链路：tcp", Duration::from_secs(3));
+    let record = mock.next_record(Duration::from_secs(3));
+    let (message_id, text) = replied(&record).expect("status 应回复原消息");
+    assert_eq!(message_id, "om-st");
     assert!(text.contains("链路：tcp"), "status 文本：{text}");
     assert!(
         text.contains("在线 Worker：1 个（w-1）"),
         "status 文本：{text}"
     );
-    assert!(text.contains("全局运行："), "status 文本：{text}");
+    assert!(text.contains("飞书任务："), "status 文本：{text}");
     assert!(text.contains("本会话：空闲"), "status 文本：{text}");
 
     drop(handle);
@@ -1723,6 +2416,236 @@ fn context_turns_zero_keeps_metadata_only() {
 }
 
 // ---------------------------------------------------------------------------
+// 图片生成（SEKAI_IMAGE_*）：generate_image → 生成 API → 上传 → 图片回复 → 文本回复
+// ---------------------------------------------------------------------------
+
+/// 已配置图像生成时的飞书运行参数（图像 API 指向同一假 HTTP 服务端）。
+fn image_options(mock: &MockFeishu) -> FeishuOptions {
+    let mut options = feishu_options(mock);
+    options.allow_users = vec![String::from("ou_1")];
+    options.image = Some(ImageConfig {
+        base_url: mock.domain.clone(),
+        api_key: String::from("image-key"),
+        model: String::from("test-image"),
+        size: None,
+    });
+    options
+}
+
+/// 第一轮调用 generate_image，收到成功工具结果后返回最终文本。
+#[derive(Clone)]
+struct ImageChat;
+
+impl ChatClient for ImageChat {
+    fn chat(&mut self, request: &ChatRequest) -> Result<ChatResponse, LlmError> {
+        assert!(
+            request
+                .tools
+                .iter()
+                .any(|tool| tool.name == "generate_image"),
+            "已配置图像生成时应注入 generate_image 工具"
+        );
+        let system = request.messages[0].content.as_deref().unwrap_or_default();
+        assert!(
+            system.contains("图片生成（飞书画图）"),
+            "system 应包含画图提示：{system}"
+        );
+        let tool_result = request
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Tool);
+        let calls = if let Some(message) = tool_result {
+            let json = Json::parse(message.content.as_ref().unwrap()).unwrap();
+            assert_eq!(json.get("ok").and_then(Json::as_bool), Some(true));
+            assert_eq!(
+                json.get_path(&["data", "status"]).and_then(Json::as_str),
+                Some("queued_for_delivery")
+            );
+            Vec::new()
+        } else {
+            vec![ToolCall {
+                id: String::from("image-call"),
+                name: String::from("generate_image"),
+                arguments: String::from(r#"{"prompt":"一只橘猫","size":"1024x1024"}"#),
+            }]
+        };
+        Ok(ChatResponse {
+            model: String::from("test"),
+            content: Some(String::from("画好了")),
+            reasoning_content: None,
+            tool_calls: calls,
+            finish_reason: None,
+            usage: Usage::default(),
+        })
+    }
+}
+
+/// 收到 image_api_error 后如实返回失败文本。
+#[derive(Clone)]
+struct ImageFailureChat;
+
+impl ChatClient for ImageFailureChat {
+    fn chat(&mut self, request: &ChatRequest) -> Result<ChatResponse, LlmError> {
+        let tool_result = request
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Tool);
+        let calls = if let Some(message) = tool_result {
+            let json = Json::parse(message.content.as_ref().unwrap()).unwrap();
+            assert_eq!(json.get("ok").and_then(Json::as_bool), Some(false));
+            assert_eq!(
+                json.get_path(&["error", "code"]).and_then(Json::as_str),
+                Some("image_api_error"),
+                "失败结果：{json:?}"
+            );
+            Vec::new()
+        } else {
+            vec![ToolCall {
+                id: String::from("image-fail-call"),
+                name: String::from("generate_image"),
+                arguments: String::from(r#"{"prompt":"一只橘猫"}"#),
+            }]
+        };
+        Ok(ChatResponse {
+            model: String::from("test"),
+            content: Some(String::from("画图失败了")),
+            reasoning_content: None,
+            tool_calls: calls,
+            finish_reason: None,
+            usage: Usage::default(),
+        })
+    }
+}
+
+#[test]
+fn image_generation_uploads_and_replies_image_then_text() {
+    let mock = MockFeishu::start();
+    let handle = FeishuHandle::start(ImageChat, image_options(&mock));
+    mock.wait_connected(1, Duration::from_secs(3));
+
+    mock.push_event(text_event(
+        "ev-image",
+        "p2p",
+        "oc_1",
+        "om-image",
+        "画一只橘猫",
+    ));
+
+    match mock.next_record(Duration::from_secs(3)) {
+        Recorded::ImageGenerated {
+            model,
+            prompt,
+            authorization,
+        } => {
+            assert_eq!(model, "test-image");
+            assert_eq!(prompt, "一只橘猫");
+            assert_eq!(authorization, "Bearer image-key");
+        }
+        other => panic!("首条应为图像生成请求，实际：{other:?}"),
+    }
+    match mock.next_record(Duration::from_secs(3)) {
+        Recorded::UploadedImage {
+            content_type,
+            authorization,
+            body,
+        } => {
+            assert_eq!(authorization, "Bearer t-test");
+            assert!(
+                content_type.starts_with("multipart/form-data; boundary="),
+                "上传 Content-Type：{content_type}"
+            );
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("name=\"image_type\""), "{text}");
+            assert!(text.contains("\r\n\r\nmessage\r\n"), "{text}");
+            assert!(text.contains("filename=\"image.png\""), "{text}");
+            assert!(text.contains("Content-Type: image/png"), "{text}");
+            assert!(
+                body.windows(TINY_PNG.len())
+                    .any(|window| window == TINY_PNG),
+                "上传请求体应包含生成的图片字节"
+            );
+        }
+        other => panic!("第二条应为图片上传，实际：{other:?}"),
+    }
+    match mock.next_record(Duration::from_secs(3)) {
+        Recorded::RepliedImage {
+            message_id,
+            image_key,
+        } => {
+            assert_eq!(message_id, "om-image");
+            assert_eq!(image_key, IMAGE_KEY);
+        }
+        other => panic!("第三条应为图片回复，实际：{other:?}"),
+    }
+    assert_eq!(
+        replied(&mock.next_record(Duration::from_secs(3))),
+        Some(("om-image", "画好了")),
+        "图片之后应发送文本回复"
+    );
+    mock.assert_no_record(Duration::from_millis(100));
+    drop(handle);
+}
+
+#[test]
+fn image_generation_failure_reports_tool_error_and_skips_upload() {
+    let mock = MockFeishu::start();
+    mock.fail_image_generation();
+    let handle = FeishuHandle::start(ImageFailureChat, image_options(&mock));
+    mock.wait_connected(1, Duration::from_secs(3));
+
+    mock.push_event(text_event(
+        "ev-image-fail",
+        "p2p",
+        "oc_1",
+        "om-fail",
+        "画一只橘猫",
+    ));
+
+    match mock.next_record(Duration::from_secs(3)) {
+        Recorded::ImageGenerated { prompt, .. } => assert_eq!(prompt, "一只橘猫"),
+        other => panic!("首条应为图像生成请求，实际：{other:?}"),
+    }
+    assert_eq!(
+        replied(&mock.next_record(Duration::from_secs(3))),
+        Some(("om-fail", "画图失败了")),
+        "生成失败时不应上传或发送图片，只回文本"
+    );
+    mock.assert_no_record(Duration::from_millis(100));
+    drop(handle);
+}
+
+#[test]
+fn image_upload_failure_still_delivers_text_reply() {
+    let mock = MockFeishu::start();
+    mock.fail_image_upload();
+    let handle = FeishuHandle::start(ImageChat, image_options(&mock));
+    mock.wait_connected(1, Duration::from_secs(3));
+
+    mock.push_event(text_event(
+        "ev-upload-fail",
+        "p2p",
+        "oc_1",
+        "om-upload-fail",
+        "画一只橘猫",
+    ));
+
+    match mock.next_record(Duration::from_secs(3)) {
+        Recorded::ImageGenerated { .. } => {}
+        other => panic!("首条应为图像生成请求，实际：{other:?}"),
+    }
+    match mock.next_record(Duration::from_secs(3)) {
+        Recorded::UploadedImage { .. } => {}
+        other => panic!("第二条应为图片上传，实际：{other:?}"),
+    }
+    assert_eq!(
+        replied(&mock.next_record(Duration::from_secs(3))),
+        Some(("om-upload-fail", "画好了")),
+        "上传失败不应阻断文本回复"
+    );
+    mock.assert_no_record(Duration::from_millis(100));
+    drop(handle);
+}
+// ---------------------------------------------------------------------------
 // 真连冒烟（`#[ignore]`，CI 不跑；见 docs/sekai-feishu.md §10）
 // ---------------------------------------------------------------------------
 
@@ -1758,11 +2681,14 @@ fn real_feishu_connect_smoke() {
         allow_users: Vec::new(),
         allow_chats: Vec::new(),
         task_admin: None,
+        reminder_file: None,
         ack: true,
         max_steps: None,
         context_turns: 8,
+        image_input: false,
         link: LinkMode::Tcp,
         http_timeout: Duration::from_secs(10),
+        image: None,
     };
     let handle = FeishuHandle::start(TestChat::instant(), options);
     // 真连握手与 endpoint 往返需要时间；提前返回（3/4）说明链路没建立。

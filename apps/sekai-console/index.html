@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Sekai · 设备管理</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="mark" viewBox="0 0 24 24"><path d="M12 2v20M3.3 7l17.4 10M3.3 17 20.7 7"/><circle cx="12" cy="12" r="4" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="search-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="activity-icon" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+    <symbol id="refresh-icon" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5m-4.5-2a8 8 0 0 1 13-4L20 9M4 15l2.5 3a8 8 0 0 0 13-4"/></symbol>
+    <symbol id="edit-icon" viewBox="0 0 24 24"><path d="m13.5 6.5 4 4m-13 9 4.5-1L20 7l-3-3L5.5 15z"/></symbol>
+    <symbol id="close-icon" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="copy-icon" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 0 0-2 2v10"/></symbol>
+    <symbol id="log-icon" viewBox="0 0 24 24"><path d="M7 3h7l5 5v13H5V3zm7 0v6h5M8 13h8m-8 4h8"/></symbol>
+  </svg>
+
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="identity"><span class="brand-icon"><svg><use href="#mark"/></svg></span><strong>Sekai</strong><span class="brand-divider"></span><span>设备管理</span></div>
+      <div class="connection"><span id="connection-dot" class="dot"></span><span id="connection-text">正在连接 Router</span><span id="address" class="address"></span></div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <header class="page-heading">
+      <div><h1>设备总览</h1><p id="summary">正在读取设备列表</p></div>
+      <div class="actions">
+        <a id="sessions-link" class="button secondary" href="/" hidden>工作区会话</a>
+        <button id="inspect-all" class="button secondary" disabled><svg><use href="#activity-icon"/></svg>查询在线设备</button>
+        <button id="add-device" class="button primary" disabled><svg><use href="#plus"/></svg>接入设备</button>
+      </div>
+    </header>
+    <p class="notice" id="notice" role="status" hidden></p>
+    <button class="button secondary" id="restart-host" type="button" hidden>重启本机宿主</button>
+
+    <div class="workspace">
+      <aside class="fleet" aria-label="设备列表">
+        <div class="pane-head"><h2>设备</h2><span id="fleet-count" class="count">0</span></div>
+        <div class="filter">
+          <label class="search"><svg><use href="#search-icon"/></svg><input id="search" type="search" placeholder="搜索名称或设备 ID" aria-label="搜索设备"></label>
+          <div class="segments" role="group" aria-label="按设备状态筛选">
+            <button type="button" data-filter="all" aria-pressed="true">全部</button>
+            <button type="button" data-filter="online" aria-pressed="false">在线</button>
+            <button type="button" data-filter="offline" aria-pressed="false">离线</button>
+          </div>
+        </div>
+        <div id="devices" class="devices"></div>
+      </aside>
+
+      <div class="main-pane">
+        <section id="device-detail" class="detail" aria-label="设备详情"></section>
+        <section id="device-tasks" class="session-form" aria-labelledby="device-tasks-title" hidden>
+          <h3 id="device-tasks-title">设备任务</h3>
+          <form id="device-task-form" class="session-form">
+            <label class="field">任务<select name="name"></select></label>
+            <label class="field">参数<input name="args" maxlength="3500"></label>
+            <button class="button primary" type="submit">派发到选中的设备</button>
+          </form>
+          <div id="task-records" aria-live="polite"></div>
+        </section>
+        <section class="activity" aria-label="查询记录">
+          <div class="pane-head"><h2><svg><use href="#log-icon"/></svg>查询记录</h2><span id="record-count" class="count">0</span></div>
+          <div id="records" class="records" aria-live="polite"></div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <dialog id="setup" aria-labelledby="setup-title">
+    <div class="dialog-head"><h2 id="setup-title">接入设备</h2><button class="icon-button" data-close title="关闭" aria-label="关闭"><svg><use href="#close-icon"/></svg></button></div>
+    <div class="dialog-body">
+      <section>
+        <h3>这台电脑</h3>
+        <button id="start-local" class="button secondary"><svg><use href="#monitor"/></svg>启动本机 Worker</button>
+        <button id="start-imported" class="button secondary" hidden>连接已导入的 Router</button>
+      </section>
+      <section>
+        <h3>另一台电脑</h3>
+        <p id="remote-hint"></p>
+        <div class="command-line"><code id="connect-command" tabindex="0"></code><button id="copy-command" class="icon-button" title="复制命令" aria-label="复制命令"><svg><use href="#copy-icon"/></svg></button></div>
+      </section>
+      <p id="setup-status" class="dialog-status" role="status"></p>
+    </div>
+  </dialog>
+
+  <dialog id="rename" aria-labelledby="rename-title">
+    <div class="dialog-head"><h2 id="rename-title">修改设备名称</h2><button class="icon-button" data-close title="关闭" aria-label="关闭"><svg><use href="#close-icon"/></svg></button></div>
+    <form id="rename-form" class="dialog-body">
+      <label class="field">设备名称<input id="device-name" maxlength="48" autocomplete="off" required></label>
+      <div class="actions"><button class="button primary" type="submit">保存名称</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

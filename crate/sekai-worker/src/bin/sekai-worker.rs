@@ -567,7 +567,10 @@ fn build_channels(args: &Args) -> DshChannels {
         LlmMode::Router => {
             let addr = args.effective_prompt_addr();
             eprintln!("sekai-worker: LLM prompt 通道 router（ingress {addr}）");
-            Some(Arc::new(RouterPromptChannel::new(addr)))
+            Some(Arc::new(
+                RouterPromptChannel::new(addr)
+                    .with_token(std::env::var("SEKAI_WORKER_PROMPT_TOKEN").ok()),
+            ))
         }
         LlmMode::Dsh => {
             eprintln!("sekai-worker: LLM prompt 通道 dsh（stdin/stdout JSONL，经 DSH 插件中转）");
