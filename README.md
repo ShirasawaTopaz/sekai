@@ -8,8 +8,9 @@
 
 在 Windows、Linux 或 macOS 上运行 `sekai-agent console` 可打开原生工作区会话和设备页。Console 支持会话恢复、文件变更和命令审批、本机 Worker 托管，以及独立发布的工具和模型插件。参见 [原生安装与 DSH 迁移](docs/sekai-agent-migration.md) 和 [插件 SDK](docs/sekai-sdk.md)。
 
-Sekai 是一个 Rust 编写的控制平面框架：常驻的 **Router** 用 LLM（DeepSeek
-function tools）把自然语言目标评估、拆解成 Task / ToolCall，派给一个或多个
+Sekai 是一个 Rust 编写的控制平面框架：常驻的 **Router** 用 LLM（默认 DeepSeek，
+支持 OpenAI 兼容 / OpenAI Responses / Anthropic function tools）把自然语言目标
+评估、拆解成 Task / ToolCall，派给一个或多个
 **Worker**（PC 进程或 ESP32 固件）执行，再把结果汇总成自然语言回答。第一个能跑通
 的完整闭环是「*列一下当前目录有哪些文件* → Router → PC Worker 的 `pc.ls` → 目录
 清单确实回来了」——PC Worker 即 **PC agent**：开箱执行本机命令与文件操作。
@@ -44,7 +45,7 @@ function tools）把自然语言目标评估、拆解成 Task / ToolCall，派�
   插件执行）；插件 `dshTools` 默认关闭、默认只读 allowlist，Router 侧仍由
   Task 权限门控，可用 `--allow-task NAME` 逐个开放。
 - **内置 HTTPS**：Router 默认用 `native-tls`（Windows schannel / 系统 OpenSSL）
-  直连 DeepSeek API，不再需要 node 或 curl（`SEKAI_HTTPS_MODE=helper` 可回退）。
+  直连 LLM API，不再需要 node 或 curl（`SEKAI_HTTPS_MODE=helper` 可回退）。
 - **`no_std` 核心**：`crate/sekai` 只依赖 `core` + `alloc`，同一份协议代码同时
   编译进宿主测试与 ESP32 固件。
 
@@ -55,7 +56,7 @@ function tools）把自然语言目标评估、拆解成 Task / ToolCall，派�
 | [crate/sekai](crate/sekai) | lib（no_std） | 核心协议库：V1 帧编解码、Worker Runtime、DeviceList、时钟抽象、MQTT 5 客户端状态机。零 IO 依赖，所有角色共用。 |
 | [crate/sekai-router](crate/sekai-router) | 常驻进程 | 连接/监听 Worker 链路，维护 Worker 生命周期（Hello/Offline/boot_id/seq 去重），LLM 评估派工，汇总回答；另开 prompt ingress（`--prompt-addr`）。 |
 | [crate/sekai-worker](crate/sekai-worker) | 宿主进程 | PC Worker（**PC agent**）：驱动 Runtime 跑 Task/ToolCall，经直连链路（stdio/TCP）与 Router 通信，提供 `pc.*` 命令/文件能力与 `pc.ask` prompt 通道；虚拟 GPIO 为 `--gpio` 可选。 |
-| [crate/sekai-gpio](crate/sekai-gpio) | lib（no_std） | 家族无关 GPIO 抽象 + `gpio.info/config/read/write` 用户工具；ESP32/STM32F1/F4 引脚表、真实后端与宿主虚拟后端（`--gpio` opt-in 后的嵌入式演示）。 |
+| [crate/sekai-gpio](crate/sekai-gpio) | lib（no_std） | 家族无关 GPIO 抽象 + 板级 `BoardProfile` + `gpio.check/info/config/read/write` 用户工具（诊断、dry-run、写后回读）；ESP32/STM32F1/F4 引脚表、真实后端与宿主虚拟后端（`--gpio` opt-in 后的嵌入式演示）。 |
 | [crate/sekai-embedded](crate/sekai-embedded) | 固件（esp32 feature 门控） | 嵌入式 Worker 启动层（ESP32）：MQTT 传输、硬件时间、真实 GPIO。**当前阶段置后**。 |
 | [crate/sekai-build](crate/sekai-build) | bin | 固件构建/烧录编排（`build` / `flash`），服务嵌入式 Worker。 |
 | [plugins/sekai-dsh](plugins/sekai-dsh) | DSH 插件 bundle | 把 `sekai-router --serve` 与 `sekai-worker connect` 接入 DeepSeek Harness，让 DSH 主会话直接操作 Worker；安装见 [docs/sekai-dsh-plugin.md](docs/sekai-dsh-plugin.md) §1（一键脚本）。worker 插件带 `autoConnect` 开关（自动连接上次连接的 Router）与 `sekai_worker_connect`/`sekai_worker_disconnect` 手动控制；可选 worker→DSH 工具桥（`dshTools`）。 |
@@ -66,9 +67,11 @@ function tools）把自然语言目标评估、拆解成 Task / ToolCall，派�
 ### 前置要求
 
 - Rust **1.88+**（workspace 为 edition 2024；代码使用 1.88 才稳定的 let-chains）；`cargo` 在 PATH 上。
-- `DEEPSEEK_API_KEY`：凡是真正调用 LLM 的形态都需要（批处理启动时校验；
-  交互会话启动时不校验、输入目标时用到；`pc.ask` 与 prompt ingress 同样需要；
-  `--dry-run` 与 `--serve` 的链路操作不需要）。
+- LLM API key：凡是真正调用 LLM 的形态都需要（批处理启动时校验；交互会话启动时
+  不校验、输入目标时用到；`pc.ask` 与 prompt ingress 同样需要；`--dry-run` 与
+  `--serve` 的链路操作不需要）。通用变量为 `SEKAI_LLM_API_KEY`，也兼容
+  `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`（由 `SEKAI_LLM_API`
+  选择接口，默认 `deepseek`）。
 - 无需任何硬件：PC Worker 即 **PC agent**，开箱执行本机命令/文件操作；虚拟 GPIO
   为 `--gpio esp32|stm32f1|stm32f4` 可选（嵌入式演示）。
 
@@ -91,7 +94,7 @@ Electron 桌面端提供工作区、会话、审批、快捷输入和 Cordis 插
 node apps/sekai-console/server.mjs
 ```
 
-点击「接入设备」→「启动本机 Worker」。重复一次即可在同一台电脑上试用两条独立连接。选中设备可查看系统信息、修改显示名称，或断开由控制台启动的 Worker。「查询在线设备」会逐台展示结果。查询无需 DeepSeek API key，查询记录保留在当前页面中，设备名称保存在当前浏览器。
+点击「接入设备」→「启动本机 Worker」。重复一次即可在同一台电脑上试用两条独立连接。选中设备可查看系统信息、修改显示名称，或断开由控制台启动的 Worker。「查询在线设备」会逐台展示结果。查询无需 LLM API key，查询记录保留在当前页面中，设备名称保存在当前浏览器。
 
 要接入其他电脑，用 `--worker-listen <管理电脑的局域网 IPv4>:7421` 启动控制台的 Router，在「接入设备」里获取命令，再到另一台电脑执行。每台电脑使用单独生成的命令，重连时使用原命令以沿用设备 ID。Worker TCP 链路仅用于可信网络，控制台页面仍只在管理电脑上访问。端口冲突时可传入 `--port 0`。按 Ctrl+C 停止控制台及其启动的 Router 和本机 Worker。
 
@@ -112,7 +115,8 @@ Router 和正在运行的 Worker。首次从旧版迁移时，需让 DSH 加载�
 
 ```bash
 # 终端 1：启动 Router（进入交互 REPL）
-export DEEPSEEK_API_KEY=sk-...        # Windows PowerShell: $env:DEEPSEEK_API_KEY="sk-..."
+export SEKAI_LLM_API_KEY=sk-...       # 也兼容 DEEPSEEK_API_KEY；接口用 SEKAI_LLM_API 选择
+# Windows PowerShell: $env:SEKAI_LLM_API_KEY="sk-..."
 ./target/release/sekai-router
 
 sekai> /start        # 引导式建连向导：选 2（tcp），回车用默认 127.0.0.1:7421
@@ -160,10 +164,11 @@ REPL 常用命令：`/help`、`/link <mqtt|stdio|tcp>`（建/换链路）、`/wo
 
 | 变量 | 含义 | 默认 |
 | --- | --- | --- |
-| `DEEPSEEK_API_KEY`（或 `API_KEY`） | DeepSeek API key | 无（调 LLM 时必需） |
-| `DEEPSEEK_BASE_URL`（或 `BASE_URL`） | OpenAI 兼容 base URL | `https://api.deepseek.com` |
-| `SEKAI_ROUTER_MODEL` | 模型名 | `deepseek-flash` |
-| `SEKAI_ROUTER_REASONING_EFFORT` | 思考强度：设置后启用 thinking 并传 `reasoning_effort`（`minimal`/`low`/`medium`/`high`/`xhigh`/`max`/`ultra`；缺省关闭 thinking） | 无（关闭） |
+| `SEKAI_LLM_API` | LLM 接口形态：`deepseek`（默认，OpenAI 兼容 + DeepSeek 思考优化）/ `openai`（OpenAI 兼容 Chat Completions）/ `openai-responses`（OpenAI Responses API）/ `anthropic`（Anthropic Messages API）；也可用 `--api` | `deepseek` |
+| `SEKAI_LLM_API_KEY`（或提供方 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`，或历史 `API_KEY`） | LLM API key | 无（调 LLM 时必需；通用变量优先） |
+| `SEKAI_LLM_BASE_URL`（或提供方 `DEEPSEEK_BASE_URL` / `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`，或历史 `BASE_URL`） | LLM base URL | 按接口：`deepseek`=`https://api.deepseek.com`；`openai`/`openai-responses`=`https://api.openai.com/v1`；`anthropic`=`https://api.anthropic.com` |
+| `SEKAI_ROUTER_MODEL`（或 `SEKAI_LLM_MODEL`） | 模型名 | 按接口：`deepseek`=`deepseek-flash`；`openai`/`openai-responses`=`gpt-4o-mini`；`anthropic`=`claude-sonnet-4-20250514` |
+| `SEKAI_ROUTER_REASONING_EFFORT` | 思考/推理强度（`minimal`/`low`/`medium`/`high`/`xhigh`/`max`/`ultra`）：`deepseek` 启用 `thinking`+`reasoning_effort`；`openai` 传 `reasoning_effort`；`openai-responses` 传 `reasoning.effort`；缺省关闭 thinking | 无（关闭） |
 | `SEKAI_LINK` | 链路类型 `mqtt`/`stdio`/`tcp` | `mqtt` |
 | `SEKAI_LISTEN_ADDR` | tcp 链路监听地址 | `127.0.0.1:7421` |
 | `SEKAI_PROMPT_ADDR` | Router prompt ingress 地址（`HOST:PORT`/`off`；交互/serve 默认 `127.0.0.1:7422`，批处理默认 `off`） | 见左 |
@@ -217,7 +222,7 @@ REPL 常用命令：`/help`、`/link <mqtt|stdio|tcp>`（建/换链路）、`/wo
 | [docs/sekai-gap-audit.md](docs/sekai-gap-audit.md) | 缺口审计：未实现/未闭环清单、证据、优先级与建议工作包 | 评估范围、排期与验收的人 |
 | [docs/sekai-protocol.md](docs/sekai-protocol.md) | V1 控制平面协议：帧格式、主题、QoS/retain、Hello、错误码 | 协议实现者、调试链路的工程师 |
 | [docs/sekai-pc-agent.md](docs/sekai-pc-agent.md) | PC agent：`pc.*` 工具/任务全表、prompt JSONL 协议、DSH 工具桥（`--dsh-tools`）、三方配置与安全 | PC Worker 使用者、插件/客户端实现者 |
-| [docs/sekai-gpio.md](docs/sekai-gpio.md) | GPIO 抽象、引脚表、`gpio.*` 工具语法与 AI 调用流程（`--gpio` opt-in 后的嵌入式演示） | 板级开发者、GPIO 集成者 |
+| [docs/sekai-gpio.md](docs/sekai-gpio.md) | GPIO 抽象、引脚表、板级 Profile、`gpio.*` 工具语法与 AI 调用流程（`--gpio` opt-in 后的嵌入式演示） | 板级开发者、GPIO 集成者 |
 | [docs/sekai-esp32.md](docs/sekai-esp32.md) | ESP32 固件：工具链、构建烧录、WiFi/MQTT 链路、排障 | 固件开发者 |
 | [docs/sekai-dsh-plugin.md](docs/sekai-dsh-plugin.md) | Sekai × DSH 插件形态与 serve 协议概览（v1.1 `prompt`、v1.2 异步/取消/管理） | DSH 使用者、插件实现者 |
 | [docs/sekai-feishu.md](docs/sekai-feishu.md) | 飞书对话入口（`--feishu`）：长连接协议、消息回路、安全模型、建连 skill | 飞书接入使用者、Router 实现者 |

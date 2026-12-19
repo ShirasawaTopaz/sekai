@@ -107,6 +107,7 @@ macro_rules! write_port {
 
 impl Stm32Family for F4 {
     const SPEC: &'static FamilySpec = &STM32F4_SPEC;
+    const BOARD: &'static crate::board::BoardProfile = &crate::board::STM32F4_LQFP100;
     type Ports = F4Ports;
     type Rcc = pac::RCC;
 
@@ -116,7 +117,7 @@ impl Stm32Family for F4 {
             .modify(|r, w| unsafe { w.bits(r.bits() | AHB1_GPIO_CLOCKS) });
     }
 
-    fn configure(ports: &mut F4Ports, spec: &'static PinSpec, config: PinConfig) {
+    fn configure(ports: &mut F4Ports, spec: &PinSpec, config: PinConfig) {
         let PinId::Port { port, pin } = spec.id else {
             return;
         };
@@ -130,7 +131,7 @@ impl Stm32Family for F4 {
         }
     }
 
-    fn read(ports: &F4Ports, spec: &'static PinSpec) -> Level {
+    fn read(ports: &F4Ports, spec: &PinSpec) -> Level {
         let PinId::Port { port, pin } = spec.id else {
             return Level::Low;
         };
@@ -144,7 +145,7 @@ impl Stm32Family for F4 {
         }
     }
 
-    fn write(ports: &mut F4Ports, spec: &'static PinSpec, level: Level) {
+    fn write(ports: &mut F4Ports, spec: &PinSpec, level: Level) {
         let PinId::Port { port, pin } = spec.id else {
             return;
         };

@@ -151,7 +151,7 @@ impl ConfigRequest {
 /// 7. `open_drain=true` 只允许在最终方向为输出时出现；
 /// 8. 能力校验（输入/输出/上下拉/开漏）与保留引脚检查在最后统一执行。
 pub fn resolve_config(
-    spec: &'static PinSpec,
+    spec: &PinSpec,
     current: Option<PinConfig>,
     request: &ConfigRequest,
 ) -> Result<PinConfig, GpioError> {
@@ -221,7 +221,7 @@ pub fn resolve_config(
 /// 校验一份**完整**配置是否与引脚能力/保留标志兼容。
 ///
 /// 后端在真正操作寄存器前调用；[resolve_config] 在合并完成后也会调用。
-pub fn validate_config(spec: &'static PinSpec, config: &PinConfig) -> Result<(), GpioError> {
+pub fn validate_config(spec: &PinSpec, config: &PinConfig) -> Result<(), GpioError> {
     ensure_not_reserved(spec)?;
     match config.direction {
         Direction::Input => {
@@ -268,7 +268,7 @@ pub fn validate_config(spec: &'static PinSpec, config: &PinConfig) -> Result<(),
 }
 
 /// 保留引脚在任何 configure/read/write 之前直接拒绝。
-pub fn ensure_not_reserved(spec: &'static PinSpec) -> Result<(), GpioError> {
+pub fn ensure_not_reserved(spec: &PinSpec) -> Result<(), GpioError> {
     if spec.flags.reserved {
         Err(GpioError::reserved_pin(spec))
     } else {

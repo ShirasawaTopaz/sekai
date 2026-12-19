@@ -9,9 +9,14 @@
 //!
 //! | 变量 | 简写 | 含义 |
 //! | --- | --- | --- |
-//! | DEEPSEEK_API_KEY | API_KEY | DeepSeek API key |
-//! | DEEPSEEK_BASE_URL | BASE_URL | OpenAI 兼容 base URL |
-//! | SEKAI_ROUTER_MODEL | - | 模型名 |
+//! | SEKAI_LLM_API | - | 接口形态：deepseek（默认）/openai/openai-responses/anthropic |
+//! | SEKAI_LLM_API_KEY | - | 通用 LLM API key（也接受各提供方专用变量与历史 API_KEY） |
+//! | SEKAI_LLM_BASE_URL | - | 通用 LLM base URL（也接受各提供方专用变量与历史 BASE_URL） |
+//! | SEKAI_ROUTER_MODEL / SEKAI_LLM_MODEL | - | 模型名（缺省按接口取默认） |
+//! | DEEPSEEK_API_KEY | API_KEY | DeepSeek API key（兼容旧配置） |
+//! | DEEPSEEK_BASE_URL | BASE_URL | DeepSeek base URL（兼容旧配置） |
+//! | OPENAI_API_KEY / ANTHROPIC_API_KEY | - | OpenAI / Anthropic API key |
+//! | OPENAI_BASE_URL / ANTHROPIC_BASE_URL | - | OpenAI / Anthropic base URL |
 //! | SEKAI_MQTT_ADDR | - | broker host:port |
 //! | SEKAI_MQTT_USERNAME / PASSWORD | - | MQTT 凭据 |
 //! | SEKAI_TOPIC_ROOT | - | 主题根 |
@@ -32,12 +37,31 @@ use sekai::sekai_wire::{MAX_DDL_MS, validate_worker_id};
 use crate::tools::normalize_task_names;
 
 use crate::agent::{ContextPolicy, DEFAULT_CONTEXT_BUDGET_BYTES, DEFAULT_CONTEXT_RETAIN_STEPS};
+use crate::llm::LlmApi;
 use crate::topic::{DEFAULT_TOPIC_ROOT, TopicError, TopicRoot};
 
-/// 默认模型。
+/// 默认接口形态（DeepSeek：保持既有默认行为与 DeepSeek 优化）。
+pub const DEFAULT_API: LlmApi = LlmApi::DeepSeek;
+/// 默认模型（DeepSeek）。
 pub const DEFAULT_MODEL: &str = "deepseek-flash";
-/// 默认 base URL。
+/// 默认 base URL（DeepSeek）。
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
+/// 环境变量名：LLM 接口形态（deepseek/openai/openai-responses/anthropic）。
+pub const ENV_LLM_API: &str = "SEKAI_LLM_API";
+/// 环境变量名：通用 LLM API key。
+pub const ENV_LLM_API_KEY: &str = "SEKAI_LLM_API_KEY";
+/// 环境变量名：通用 LLM base URL。
+pub const ENV_LLM_BASE_URL: &str = "SEKAI_LLM_BASE_URL";
+/// 环境变量名：模型别名。
+pub const ENV_LLM_MODEL: &str = "SEKAI_LLM_MODEL";
+/// 环境变量名：OpenAI API key。
+pub const ENV_OPENAI_API_KEY: &str = "OPENAI_API_KEY";
+/// 环境变量名：OpenAI base URL。
+pub const ENV_OPENAI_BASE_URL: &str = "OPENAI_BASE_URL";
+/// 环境变量名：Anthropic API key。
+pub const ENV_ANTHROPIC_API_KEY: &str = "ANTHROPIC_API_KEY";
+/// 环境变量名：Anthropic base URL。
+pub const ENV_ANTHROPIC_BASE_URL: &str = "ANTHROPIC_BASE_URL";
 /// 默认最大 agent 步数：**非 PC Worker 链路（MQTT/嵌入式）**的默认上限。
 ///
 /// 直连 PC Worker（stdio/tcp）默认不设上限（见 [`Config::max_steps`]）；
@@ -248,7 +272,7 @@ impl fmt::Display for ConfigError {
             Self::Io(message) => write!(f, "读取 goal 文件失败：{message}"),
             Self::ApiKeyRequired => write!(
                 f,
-                "缺少 API key：设置 {ENV_API_KEY}（或 {ENV_API_KEY_ALT}，--dry-run/交互会话/--serve 除外）"
+                "缺少 API key：设置 {ENV_LLM_API_KEY}（或按接口设置 DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY；--dry-run/交互会话/--serve 除外）"
             ),
         }
     }
@@ -272,9 +296,11 @@ pub enum Parsed {
 pub struct Config {
     /// 自然语言目标（dry-run/交互模式可空）。
     pub goal: Option<String>,
-    /// DeepSeek API key（dry-run/交互模式可空）。
+    /// LLM API 形态（默认 DeepSeek；由 `SEKAI_LLM_API` / `--api` 选择）。
+    pub api: LlmApi,
+    /// LLM API key（dry-run/交互模式可空）。
     pub api_key: Option<String>,
-    /// OpenAI 兼容 base URL，不带 /chat/completions 后缀。
+    /// API base URL（不含具体端点路径；Anthropic 允许末尾带 /v1）。
     pub base_url: String,
     /// 模型名。
     pub model: String,
@@ -348,6 +374,12 @@ pub struct Config {
     /// link 是否被显式指定（`SEKAI_LINK` 或 `--link`）；feishu 形态据此
     /// 决定是否覆盖为默认 tcp。
     link_explicit: bool,
+    /// base URL 是否由 CLI `--base-url` 显式指定（`--api` 改写时保留）。
+    base_url_cli: bool,
+    /// 模型名是否由 CLI `--model` 显式指定（`--api` 改写时保留）。
+    model_cli: bool,
+    /// 环境变量里的 LLM 凭据/地址候选（`--api` 改写时按新接口重算，Debug 不输出）。
+    llm_sources: LlmEnvSources,
     /// 步数上限是否被显式指定（`SEKAI_MAX_STEPS` 或 `--max-steps`）；未指定
     /// 时 apply_args 末尾按最终链路重算默认值。
     max_steps_explicit: bool,
@@ -365,6 +397,7 @@ impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
             .field("goal", &self.goal)
+            .field("api", &self.api.as_str())
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("base_url", &self.base_url)
             .field("model", &self.model)
@@ -406,6 +439,112 @@ impl fmt::Debug for Config {
     }
 }
 
+/// 环境变量中的 LLM 凭据/地址候选（不参与 Debug 输出）。
+#[derive(Clone, Default)]
+struct LlmEnvSources {
+    api_key_generic: Option<String>,
+    api_key_deepseek: Option<String>,
+    api_key_openai: Option<String>,
+    api_key_anthropic: Option<String>,
+    api_key_legacy: Option<String>,
+    base_url_generic: Option<String>,
+    base_url_deepseek: Option<String>,
+    base_url_openai: Option<String>,
+    base_url_anthropic: Option<String>,
+    base_url_legacy: Option<String>,
+    model: Option<String>,
+}
+
+impl LlmEnvSources {
+    fn from_env_map(env: &HashMap<String, String>) -> Self {
+        Self {
+            api_key_generic: env_string(env, &[ENV_LLM_API_KEY]),
+            api_key_deepseek: env_string(env, &[ENV_API_KEY]),
+            api_key_openai: env_string(env, &[ENV_OPENAI_API_KEY]),
+            api_key_anthropic: env_string(env, &[ENV_ANTHROPIC_API_KEY]),
+            api_key_legacy: env_string(env, &[ENV_API_KEY_ALT]),
+            base_url_generic: env_string(env, &[ENV_LLM_BASE_URL]),
+            base_url_deepseek: env_string(env, &[ENV_BASE_URL]),
+            base_url_openai: env_string(env, &[ENV_OPENAI_BASE_URL]),
+            base_url_anthropic: env_string(env, &[ENV_ANTHROPIC_BASE_URL]),
+            base_url_legacy: env_string(env, &[ENV_BASE_URL_ALT]),
+            model: env_string(env, &[ENV_MODEL, ENV_LLM_MODEL]),
+        }
+    }
+
+    fn api_key(&self, api: LlmApi) -> Option<String> {
+        if let Some(value) = &self.api_key_generic {
+            return Some(value.clone());
+        }
+        let specific = match api {
+            LlmApi::DeepSeek => &self.api_key_deepseek,
+            LlmApi::OpenAi | LlmApi::OpenAiResponses => &self.api_key_openai,
+            LlmApi::Anthropic => &self.api_key_anthropic,
+        };
+        if let Some(value) = specific {
+            return Some(value.clone());
+        }
+        self.api_key_legacy.clone()
+    }
+
+    fn base_url(&self, api: LlmApi) -> String {
+        if let Some(value) = &self.base_url_generic {
+            return value.clone();
+        }
+        let specific = match api {
+            LlmApi::DeepSeek => &self.base_url_deepseek,
+            LlmApi::OpenAi | LlmApi::OpenAiResponses => &self.base_url_openai,
+            LlmApi::Anthropic => &self.base_url_anthropic,
+        };
+        if let Some(value) = specific {
+            return value.clone();
+        }
+        if let Some(value) = &self.base_url_legacy {
+            return value.clone();
+        }
+        String::from(api.default_base_url())
+    }
+
+    fn model(&self, api: LlmApi) -> String {
+        self.model
+            .clone()
+            .unwrap_or_else(|| String::from(api.default_model()))
+    }
+}
+
+/// 解析接口形态：显式 `SEKAI_LLM_API` 优先；否则按提供方专用变量/通用变量推断，
+/// 都未设置时沿用默认 DeepSeek（兼容旧配置）。
+fn detect_llm_api(env: &HashMap<String, String>) -> Result<LlmApi, ConfigError> {
+    if let Some(value) = env_string(env, &[ENV_LLM_API]) {
+        return LlmApi::parse(&value).ok_or_else(|| ConfigError::InvalidEnv {
+            name: ENV_LLM_API,
+            message: format!("必须是 deepseek/openai/openai-responses/anthropic：{value}"),
+        });
+    }
+    if env_string(env, &[ENV_API_KEY, ENV_BASE_URL]).is_some() {
+        return Ok(LlmApi::DeepSeek);
+    }
+    if env_string(env, &[ENV_ANTHROPIC_API_KEY, ENV_ANTHROPIC_BASE_URL]).is_some() {
+        return Ok(LlmApi::Anthropic);
+    }
+    if env_string(env, &[ENV_OPENAI_API_KEY, ENV_OPENAI_BASE_URL]).is_some() {
+        return Ok(LlmApi::OpenAi);
+    }
+    if env_string(env, &[ENV_LLM_API_KEY, ENV_LLM_BASE_URL, ENV_LLM_MODEL]).is_some() {
+        if let Some(base) = env_string(env, &[ENV_LLM_BASE_URL]) {
+            let lower = base.to_ascii_lowercase();
+            if lower.contains("anthropic") || lower.contains("claude") {
+                return Ok(LlmApi::Anthropic);
+            }
+            if lower.contains("deepseek") {
+                return Ok(LlmApi::DeepSeek);
+            }
+        }
+        return Ok(LlmApi::OpenAi);
+    }
+    Ok(DEFAULT_API)
+}
+
 impl Config {
     /// 从当前进程环境构造配置（不含 goal）。
     pub fn from_env() -> Result<Self, ConfigError> {
@@ -443,10 +582,11 @@ impl Config {
         let topic_text =
             env_string(env, &[ENV_TOPIC_ROOT]).unwrap_or_else(|| String::from(DEFAULT_TOPIC_ROOT));
         let topic_root = TopicRoot::new(topic_text).map_err(ConfigError::Topic)?;
-        let base_url = env_string(env, &[ENV_BASE_URL, ENV_BASE_URL_ALT])
-            .unwrap_or_else(|| String::from(DEFAULT_BASE_URL));
+        let api = detect_llm_api(env)?;
+        let llm_sources = LlmEnvSources::from_env_map(env);
+        let base_url = llm_sources.base_url(api);
         validate_base_url(&base_url)?;
-        let model = env_string(env, &[ENV_MODEL]).unwrap_or_else(|| String::from(DEFAULT_MODEL));
+        let model = llm_sources.model(api);
         let reasoning_effort = match env_string(env, &[ENV_REASONING_EFFORT]) {
             Some(value) => {
                 let normalized = value.trim().to_ascii_lowercase();
@@ -466,7 +606,7 @@ impl Config {
             }
             None => None,
         };
-        let api_key = env_string(env, &[ENV_API_KEY, ENV_API_KEY_ALT]);
+        let api_key = llm_sources.api_key(api);
         // 显式值优先（两类链路同值）；未显式给出时按链路取默认：
         // 直连 PC Worker 不设上限，MQTT/嵌入式 Worker 保留 DEFAULT_MAX_STEPS。
         let max_steps_env = env_u64(env, ENV_MAX_STEPS)?;
@@ -534,6 +674,7 @@ impl Config {
         let image = ImageConfig::from_env_map(env)?;
         Ok(Self {
             goal: None,
+            api,
             api_key,
             base_url,
             model,
@@ -567,6 +708,9 @@ impl Config {
             feishu_config,
             image,
             link_explicit,
+            base_url_cli: false,
+            model_cli: false,
+            llm_sources,
             max_steps_explicit,
             // 环境变量原始值（可为 off）；apply_args 里统一校验并按运行形态
             // 决定默认值。
@@ -636,17 +780,37 @@ impl Config {
                     })?;
                     self.worker_filter = Some(value);
                 }
+                "--api" => {
+                    let value = take_value("--api")?;
+                    let api = LlmApi::parse(&value).ok_or_else(|| {
+                        ConfigError::InvalidArg(format!(
+                            "--api 不支持 {value:?}（可选 deepseek/openai/openai-responses/anthropic）"
+                        ))
+                    })?;
+                    self.api = api;
+                    self.api_key = self.llm_sources.api_key(api);
+                    if !self.base_url_cli {
+                        let base_url = self.llm_sources.base_url(api);
+                        validate_base_url(&base_url)?;
+                        self.base_url = base_url;
+                    }
+                    if !self.model_cli {
+                        self.model = self.llm_sources.model(api);
+                    }
+                }
                 "--model" => {
                     let value = take_value("--model")?;
                     if value.trim().is_empty() {
                         return Err(ConfigError::InvalidArg(String::from("--model 不能为空")));
                     }
                     self.model = value;
+                    self.model_cli = true;
                 }
                 "--base-url" => {
                     let value = take_value("--base-url")?;
                     validate_base_url(&value)?;
                     self.base_url = value;
+                    self.base_url_cli = true;
                 }
                 "--max-steps" => {
                     let value = parse_u64("--max-steps", &take_value("--max-steps")?)?;
@@ -1195,7 +1359,7 @@ fn early_action(args: &[String]) -> Option<Parsed> {
             "--version" => version = true,
             // Values (including valid Task names such as "--help") are not switches.
             "--goal" | "--goal-file" | "--link" | "--worker-bin" | "--worker-arg" | "--listen"
-            | "--worker" | "--model" | "--base-url" | "--max-steps" | "--ddl-ms"
+            | "--worker" | "--api" | "--model" | "--base-url" | "--max-steps" | "--ddl-ms"
             | "--timeout-ms" | "--wait-worker-ms" | "--trace" | "--allow-task"
             | "--prompt-addr" => {
                 flags.next();
@@ -1235,15 +1399,26 @@ pub fn usage() -> String {
                                         docs/sekai-feishu.md）
 
 必需环境变量：
-  {ENV_API_KEY}        DeepSeek API key（--dry-run、交互会话与 --serve 的链路操作除外；也接受 {ENV_API_KEY_ALT}）
+  {ENV_LLM_API_KEY}    LLM API key（也接受提供方变量 DEEPSEEK_API_KEY / OPENAI_API_KEY /
+                        ANTHROPIC_API_KEY 与历史 {ENV_API_KEY_ALT}；--dry-run、
+                        交互会话与 --serve 的链路操作除外）
   {ENV_MQTT_ADDR}      MQTT broker 地址，例如 127.0.0.1:1883（--link mqtt 批处理时必需）
 
 可选环境变量：
-  {ENV_BASE_URL}        OpenAI 兼容 base URL，默认 {DEFAULT_BASE_URL}
-  {ENV_MODEL}           模型名，默认 {DEFAULT_MODEL}
+  {ENV_LLM_API}        接口形态：deepseek（默认，OpenAI 兼容 + DeepSeek 思考优化）/
+                        openai（OpenAI 兼容 Chat Completions）/openai-responses/
+                        anthropic（Anthropic Messages API）
+  {ENV_LLM_BASE_URL}    通用 base URL（也接受 DEEPSEEK_BASE_URL / OPENAI_BASE_URL /
+                        ANTHROPIC_BASE_URL 与历史 {ENV_BASE_URL_ALT}；缺省按接口：
+                        deepseek={DEFAULT_BASE_URL}、openai/openai-responses=
+                        https://api.openai.com/v1、anthropic=https://api.anthropic.com）
+  {ENV_MODEL}           模型名（也接受 {ENV_LLM_MODEL}；缺省按接口取默认，
+                        deepseek={DEFAULT_MODEL}）
   {ENV_REASONING_EFFORT}
-                        思考强度：设置后启用 thinking 并传给 API
-                        （minimal/low/medium/high/xhigh/max/ultra；缺省关闭 thinking）
+                        思考/推理强度（minimal/low/medium/high/xhigh/max/ultra）：
+                        deepseek 启用 thinking+reasoning_effort；openai 传
+                        reasoning_effort；openai-responses 传 reasoning.effort；
+                        anthropic 暂不发送扩展思考；缺省关闭 thinking
   {ENV_LINK}            链路类型 mqtt/stdio/tcp，默认 mqtt
   {ENV_WORKER_BIN}      stdio 链路拉起的 Worker 程序，默认 {DEFAULT_WORKER_BIN}
   {ENV_LISTEN_ADDR}     tcp 链路监听地址，默认 {DEFAULT_LISTEN_ADDR}
@@ -1288,6 +1463,8 @@ pub fn usage() -> String {
   -i, --interactive     强制进入交互会话（与 --goal 互斥）
   --tui                 全屏 TUI 交互界面（蕴含 -i；非终端时回退行式 REPL）
   --worker <ID>         只允许操作指定Worker
+  --api <NAME>          选择 LLM 接口形态：deepseek（默认）/openai/openai-responses/
+                        anthropic（环境变量 {ENV_LLM_API}）
   --model <NAME>        覆盖模型
   --base-url <URL>      覆盖 API base URL
   --max-steps <N>       agent 最大步数（1..=64）；缺省直连 PC Worker（stdio/tcp）
@@ -1537,6 +1714,142 @@ mod tests {
             .apply_args(&args(&["--serve", "--max-steps", "3", "--link", "mqtt"]))
             .unwrap();
         assert_eq!(config.max_steps, Some(3));
+    }
+
+    #[test]
+    fn llm_api_env_selects_protocol_and_defaults() {
+        let mut map = env();
+        map.insert(String::from(ENV_LLM_API), String::from("anthropic"));
+        map.insert(String::from(ENV_ANTHROPIC_API_KEY), String::from("sk-ant"));
+        map.insert(
+            String::from(ENV_ANTHROPIC_BASE_URL),
+            String::from("https://anthropic.example/"),
+        );
+        let config = Config::from_env_map(&map).unwrap();
+        assert_eq!(config.api, LlmApi::Anthropic);
+        assert_eq!(config.api_key.as_deref(), Some("sk-ant"));
+        assert_eq!(config.base_url, "https://anthropic.example/");
+        assert_eq!(config.model, LlmApi::Anthropic.default_model());
+
+        // 通用变量优先于提供方专用变量；模型别名 SEKAI_LLM_MODEL 生效。
+        let mut map = env();
+        map.remove(ENV_API_KEY);
+        map.insert(String::from(ENV_LLM_API), String::from("openai-responses"));
+        map.insert(String::from(ENV_LLM_API_KEY), String::from("sk-generic"));
+        map.insert(String::from(ENV_OPENAI_API_KEY), String::from("sk-openai"));
+        map.insert(
+            String::from(ENV_LLM_BASE_URL),
+            String::from("http://127.0.0.1:9/v1"),
+        );
+        map.insert(String::from(ENV_LLM_MODEL), String::from("custom-model"));
+        let config = Config::from_env_map(&map).unwrap();
+        assert_eq!(config.api, LlmApi::OpenAiResponses);
+        assert_eq!(config.api_key.as_deref(), Some("sk-generic"));
+        assert_eq!(config.base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(config.model, "custom-model");
+
+        // 显式枚举值非法时报配置错误。
+        let mut map = env();
+        map.insert(String::from(ENV_LLM_API), String::from("unknown"));
+        assert!(matches!(
+            Config::from_env_map(&map).unwrap_err(),
+            ConfigError::InvalidEnv {
+                name: ENV_LLM_API,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn llm_provider_inferred_from_provider_env_and_generic_base_url() {
+        // 只有 Anthropic 变量：推断 Anthropic 并使用其默认 base/model。
+        let mut map = HashMap::new();
+        map.insert(String::from(ENV_MQTT_ADDR), String::from("127.0.0.1:1883"));
+        map.insert(String::from(ENV_ANTHROPIC_API_KEY), String::from("sk-ant"));
+        let config = Config::from_env_map(&map).unwrap();
+        assert_eq!(config.api, LlmApi::Anthropic);
+        assert_eq!(config.base_url, LlmApi::Anthropic.default_base_url());
+        assert_eq!(config.model, LlmApi::Anthropic.default_model());
+
+        // 只有 OpenAI 变量：推断通用 OpenAI 兼容接口。
+        map.remove(ENV_ANTHROPIC_API_KEY);
+        map.insert(String::from(ENV_OPENAI_API_KEY), String::from("sk-oa"));
+        let config = Config::from_env_map(&map).unwrap();
+        assert_eq!(config.api, LlmApi::OpenAi);
+        assert_eq!(config.base_url, LlmApi::OpenAi.default_base_url());
+        assert_eq!(config.api_key.as_deref(), Some("sk-oa"));
+
+        // 只有通用变量：非 DeepSeek/Anthropic 的 base URL 按通用 OpenAI 兼容处理。
+        map.remove(ENV_OPENAI_API_KEY);
+        map.insert(String::from(ENV_LLM_API_KEY), String::from("sk-generic"));
+        map.insert(
+            String::from(ENV_LLM_BASE_URL),
+            String::from("http://127.0.0.1:11434/v1"),
+        );
+        let config = Config::from_env_map(&map).unwrap();
+        assert_eq!(config.api, LlmApi::OpenAi);
+        assert_eq!(config.base_url, "http://127.0.0.1:11434/v1");
+
+        // 通用 base URL 指向 DeepSeek：仍可推断回 DeepSeek 优化模式。
+        map.insert(
+            String::from(ENV_LLM_BASE_URL),
+            String::from("https://api.deepseek.com"),
+        );
+        let config = Config::from_env_map(&map).unwrap();
+        assert_eq!(config.api, LlmApi::DeepSeek);
+    }
+
+    #[test]
+    fn api_cli_flag_switches_protocol_and_reselects_credentials() {
+        let mut map = env();
+        map.insert(String::from(ENV_ANTHROPIC_API_KEY), String::from("sk-ant"));
+        let mut config = Config::from_env_map(&map).unwrap();
+        assert_eq!(config.api, LlmApi::DeepSeek);
+        assert_eq!(config.api_key.as_deref(), Some("sk-test"));
+        config.apply_args(&args(&["--api", "anthropic"])).unwrap();
+        assert_eq!(config.api, LlmApi::Anthropic);
+        assert_eq!(config.api_key.as_deref(), Some("sk-ant"));
+        assert_eq!(config.base_url, LlmApi::Anthropic.default_base_url());
+        assert_eq!(config.model, LlmApi::Anthropic.default_model());
+
+        // 只有不匹配的提供方 key：切换接口后不得沿用旧提供方 key。
+        let mut map = env();
+        map.remove(ENV_API_KEY);
+        map.insert(String::from(ENV_OPENAI_API_KEY), String::from("sk-openai"));
+        let mut config = Config::from_env_map(&map).unwrap();
+        config.apply_args(&args(&["--api", "anthropic"])).unwrap();
+        assert_eq!(config.api, LlmApi::Anthropic);
+        assert_eq!(config.api_key, None);
+
+        // --api 不改写显式 --model/--base-url（任意顺序）。
+        let mut config = Config::from_env_map(&env()).unwrap();
+        config
+            .apply_args(&args(&[
+                "--base-url",
+                "http://127.0.0.1:8080/v1",
+                "--api",
+                "openai",
+                "--model",
+                "local-model",
+            ]))
+            .unwrap();
+        assert_eq!(config.api, LlmApi::OpenAi);
+        assert_eq!(config.base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(config.model, "local-model");
+
+        let mut config = Config::from_env_map(&env()).unwrap();
+        config
+            .apply_args(&args(&[
+                "--api",
+                "anthropic",
+                "--base-url",
+                "https://x.example",
+            ]))
+            .unwrap();
+        assert_eq!(config.base_url, "https://x.example");
+
+        let mut config = Config::from_env_map(&env()).unwrap();
+        assert!(config.apply_args(&args(&["--api", "bogus"])).is_err());
     }
 
     #[test]

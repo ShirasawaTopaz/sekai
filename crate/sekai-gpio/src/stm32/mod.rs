@@ -31,12 +31,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::board::BoardProfile;
 use crate::config::{Direction, Level, PinConfig, validate_config};
 use crate::family::{FamilySpec, PinSpec};
 use crate::pin::PinId;
-use crate::port::{
-    GpioError, GpioPort, PinDescription, ensure_input_mode, ensure_output_mode, lookup,
-};
+use crate::port::{GpioError, GpioPort, PinDescription, ensure_input_mode, ensure_output_mode};
 
 /// STM32 家族差异：引脚表、端口集合、RCC 与寄存器访问。
 ///
@@ -45,6 +44,8 @@ use crate::port::{
 pub trait Stm32Family {
     /// 家族引脚表。
     const SPEC: &'static FamilySpec;
+    /// 该家族默认板级 profile。
+    const BOARD: &'static BoardProfile;
     /// GPIO 端口外设集合（F1：`F1Ports`；F4：`F4Ports`）。
     type Ports;
     /// RCC 外设。
@@ -54,13 +55,13 @@ pub trait Stm32Family {
     fn enable_clocks(rcc: &mut Self::Rcc, ports: &mut Self::Ports);
 
     /// 把一份**已校验**的配置写入寄存器。
-    fn configure(ports: &mut Self::Ports, spec: &'static PinSpec, config: PinConfig);
+    fn configure(ports: &mut Self::Ports, spec: &PinSpec, config: PinConfig);
 
     /// 读取引脚输入电平（IDR）。
-    fn read(ports: &Self::Ports, spec: &'static PinSpec) -> Level;
+    fn read(ports: &Self::Ports, spec: &PinSpec) -> Level;
 
     /// 写引脚输出电平（BSRR，置位/复位各占一半）。
-    fn write(ports: &mut Self::Ports, spec: &'static PinSpec, level: Level);
+    fn write(ports: &mut Self::Ports, spec: &PinSpec, level: Level);
 }
 
 /// 家族无关的 STM32 GPIO 后端。
@@ -70,12 +71,13 @@ pub trait Stm32Family {
 /// 返回它，避免为读回输出锁存而增加额外的家族接口。
 pub struct Stm32Gpio<F: Stm32Family> {
     ports: F::Ports,
+    board: &'static BoardProfile,
     /// 每个槽位的当前配置；长度等于 `F::SPEC.slots`，未配置为 `None`。
     configs: Vec<Option<PinConfig>>,
 }
 
 impl<F: Stm32Family> Stm32Gpio<F> {
-    /// 创建后端并使能 GPIO 时钟；`ports` 的所有权移交给后端。
+    /// 创建后端并使用家族默认板卡，使能 GPIO 时钟；`ports` 的所有权移交给后端。
     ///
     /// 板级工程必须保证 `ports` 中的外设 token 此后不再被其他代码使用。
     pub fn new(ports: F::Ports, rcc: &mut F::Rcc) -> Self {
@@ -83,8 +85,31 @@ impl<F: Stm32Family> Stm32Gpio<F> {
         F::enable_clocks(rcc, &mut ports);
         Self {
             ports,
+            board: F::BOARD,
             configs: vec![None; F::SPEC.slots],
         }
+    }
+
+    /// 用指定板级 profile 创建后端；profile 芯片必须与家族表一致。
+    pub fn with_board(
+        ports: F::Ports,
+        rcc: &mut F::Rcc,
+        board: &'static BoardProfile,
+    ) -> Result<Self, GpioError> {
+        if board.chip.chip() != F::SPEC.chip || board.chip.kind() != F::SPEC.family {
+            return Err(GpioError::invalid(alloc::format!(
+                "板级配置 {} 与 {} 家族不匹配",
+                board.id,
+                F::SPEC.chip
+            )));
+        }
+        let mut ports = ports;
+        F::enable_clocks(rcc, &mut ports);
+        Ok(Self {
+            ports,
+            board,
+            configs: vec![None; F::SPEC.slots],
+        })
     }
 
     /// 端口外设引用（板级需要直接操作端口寄存器时使用）。
@@ -92,29 +117,41 @@ impl<F: Stm32Family> Stm32Gpio<F> {
         &self.ports
     }
 
+    /// 当前板级 profile。
+    pub fn board(&self) -> &'static BoardProfile {
+        self.board
+    }
+
     /// 应用一份完整配置；校验失败不会触碰寄存器。
     pub fn configure(&mut self, pin: PinId, config: PinConfig) -> Result<(), GpioError> {
-        let spec = lookup(F::SPEC, pin)?;
+        let spec = self.board.resolve_id_in(F::SPEC, pin)?;
         // 保留/能力检查在触碰硬件之前完成。
-        validate_config(spec, &config)?;
-        F::configure(&mut self.ports, spec, config);
-        self.configs[usize::from(spec.slot)] = Some(config);
+        validate_config(&spec, &config)?;
+        let slot = usize::from(spec.slot);
+        if slot >= self.configs.len() {
+            return Err(slot_out_of_range(&spec));
+        }
+        F::configure(&mut self.ports, &spec, config);
+        self.configs[slot] = Some(config);
         Ok(())
     }
 
     /// 读取已配置为输入的引脚电平。
     pub fn read(&mut self, pin: PinId) -> Result<Level, GpioError> {
-        let spec = lookup(F::SPEC, pin)?;
-        ensure_input_mode(spec, self.configs[usize::from(spec.slot)])?;
-        Ok(F::read(&self.ports, spec))
+        let spec = self.board.resolve_id_in(F::SPEC, pin)?;
+        let slot = checked_slot::<F>(&spec)?;
+        let config = self.configs.get(slot).copied().flatten();
+        ensure_input_mode(&spec, config)?;
+        Ok(F::read(&self.ports, &spec))
     }
 
     /// 写入已配置为输出的引脚电平。
     pub fn write(&mut self, pin: PinId, level: Level) -> Result<(), GpioError> {
-        let spec = lookup(F::SPEC, pin)?;
-        let slot = usize::from(spec.slot);
-        let mut config = ensure_output_mode(spec, self.configs[slot])?;
-        F::write(&mut self.ports, spec, level);
+        let spec = self.board.resolve_id_in(F::SPEC, pin)?;
+        let slot = checked_slot::<F>(&spec)?;
+        let config = self.configs.get(slot).copied().flatten();
+        let mut config = ensure_output_mode(&spec, config)?;
+        F::write(&mut self.ports, &spec, level);
         // 记录最新 ODR 锁存值，供 gpio.info 的 describe 使用。
         config.level = level;
         self.configs[slot] = Some(config);
@@ -123,10 +160,11 @@ impl<F: Stm32Family> Stm32Gpio<F> {
 
     /// 读取引脚描述；未配置/保留引脚也允许（`gpio.info` 使用）。
     pub fn describe(&mut self, pin: PinId) -> Result<PinDescription, GpioError> {
-        let spec = lookup(F::SPEC, pin)?;
-        let config = self.configs[usize::from(spec.slot)];
+        let spec = self.board.resolve_id_in(F::SPEC, pin)?;
+        let slot = checked_slot::<F>(&spec)?;
+        let config = self.configs.get(slot).copied().flatten();
         let level = config.map(|config| match config.direction {
-            Direction::Input => F::read(&self.ports, spec),
+            Direction::Input => F::read(&self.ports, &spec),
             Direction::Output => config.level,
         });
         Ok(PinDescription {
@@ -145,9 +183,31 @@ impl<F: Stm32Family> Stm32Gpio<F> {
     }
 }
 
+/// 槽位越界属于后端内部错误（协议错误码 Internal）。
+fn slot_out_of_range(spec: &PinSpec) -> GpioError {
+    GpioError::backend(alloc::format!(
+        "GPIO 后端错误：引脚 {} 的槽位 {} 越过状态数组",
+        spec.id,
+        spec.slot
+    ))
+}
+
+/// 校验家族表槽位下标在状态数组范围内并返回该下标。
+fn checked_slot<F: Stm32Family>(spec: &PinSpec) -> Result<usize, GpioError> {
+    let slot = usize::from(spec.slot);
+    if slot >= F::SPEC.slots {
+        return Err(slot_out_of_range(spec));
+    }
+    Ok(slot)
+}
+
 impl<F: Stm32Family> GpioPort for Stm32Gpio<F> {
     fn spec(&self) -> &'static FamilySpec {
         F::SPEC
+    }
+
+    fn board(&self) -> &'static BoardProfile {
+        self.board
     }
 
     fn configure(&mut self, pin: PinId, config: PinConfig) -> Result<(), GpioError> {
@@ -175,6 +235,7 @@ impl<F: Stm32Family> fmt::Debug for Stm32Gpio<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Stm32Gpio")
             .field("chip", &F::SPEC.chip)
+            .field("board", &self.board.id)
             .field("configured", &self.configured_count())
             .finish()
     }
@@ -193,8 +254,9 @@ pub(crate) const fn insert_bits(current: u32, shift: u32, width: u32, value: u32
 #[cfg(test)]
 mod tests {
     use super::{Stm32Family, Stm32Gpio, insert_bits};
+    use crate::board::BoardProfile;
     use crate::config::{Direction, Level, PinConfig, Pull};
-    use crate::family::{FamilyKind, FamilySpec, PinCaps, PinFlags, PinSpec};
+    use crate::family::{ChipFamily, FamilyKind, FamilySpec, PinCaps, PinFlags, PinSpec};
     use crate::pin::{PinId, Port};
     use crate::port::{BackendKind, GpioError, GpioPort};
     use alloc::rc::Rc;
@@ -243,10 +305,20 @@ mod tests {
 
     static MOCK_SPEC: FamilySpec = FamilySpec {
         family: FamilyKind::Stm32,
-        chip: "stm32-mock",
+        chip: "stm32f1",
         pins: MOCK_PINS,
         slots: 48,
         ports: &[Port::A, Port::B, Port::C],
+    };
+
+    static MOCK_BOARD: BoardProfile = BoardProfile {
+        id: "stm32f1-mock",
+        name: "STM32 mock board",
+        chip: ChipFamily::Stm32F1,
+        package: "mock",
+        bootloader: "",
+        peripherals: &[],
+        pin_overrides: &[],
     };
 
     /// mock 寄存器组；每次配置/写/读都累加计数，用于断言“校验失败不触碰硬件”。
@@ -311,6 +383,7 @@ mod tests {
 
     impl Stm32Family for MockFamily {
         const SPEC: &'static FamilySpec = &MOCK_SPEC;
+        const BOARD: &'static BoardProfile = &MOCK_BOARD;
         type Ports = MockPorts;
         type Rcc = MockRcc;
 
@@ -321,7 +394,7 @@ mod tests {
             regs.clocks |= CLOCK_BITS;
         }
 
-        fn configure(ports: &mut MockPorts, spec: &'static PinSpec, config: PinConfig) {
+        fn configure(ports: &mut MockPorts, spec: &PinSpec, config: PinConfig) {
             let Some((port, pin)) = mock_port_pin(spec.id) else {
                 return;
             };
@@ -351,7 +424,7 @@ mod tests {
             regs.configure_writes += 1;
         }
 
-        fn read(ports: &MockPorts, spec: &'static PinSpec) -> Level {
+        fn read(ports: &MockPorts, spec: &PinSpec) -> Level {
             let Some((port, pin)) = mock_port_pin(spec.id) else {
                 return Level::Low;
             };
@@ -360,7 +433,7 @@ mod tests {
             Level::from_bool(regs.idr[port] & (1u32 << pin) != 0)
         }
 
-        fn write(ports: &mut MockPorts, spec: &'static PinSpec, level: Level) {
+        fn write(ports: &mut MockPorts, spec: &PinSpec, level: Level) {
             let Some((port, pin)) = mock_port_pin(spec.id) else {
                 return;
             };
@@ -447,7 +520,8 @@ mod tests {
         assert_eq!(rcc, CLOCK_BITS);
         assert_eq!(gpio.configured_count(), 0);
         assert_eq!(gpio.backend(), BackendKind::Hardware);
-        assert_eq!(gpio.spec().chip, "stm32-mock");
+        assert_eq!(gpio.spec().chip, "stm32f1");
+        assert_eq!(gpio.board().id, "stm32f1-mock");
         {
             let regs = regs.borrow();
             assert_eq!(regs.clock_writes, 1);

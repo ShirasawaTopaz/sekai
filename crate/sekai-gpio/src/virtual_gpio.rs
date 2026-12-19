@@ -15,12 +15,13 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::board::{self, BoardProfile};
 use crate::config::{Direction, Level, PinConfig, validate_config};
 use crate::family::{ChipFamily, FamilySpec, PinSpec};
 use crate::pin::PinId;
 use crate::port::{
     BackendKind, GpioError, GpioPort, PinDescription, ensure_input_mode, ensure_operable,
-    ensure_output_mode, lookup,
+    ensure_output_mode,
 };
 
 /// 单个虚拟引脚的状态。
@@ -40,15 +41,20 @@ struct VirtualPinState {
 /// 学到的行为与硬件一致。
 #[derive(Debug)]
 pub struct VirtualGpio {
-    family: ChipFamily,
+    board: &'static BoardProfile,
     spec: &'static FamilySpec,
     pins: Vec<VirtualPinState>,
 }
 
 impl VirtualGpio {
-    /// 用指定家族的引脚表创建虚拟后端。
+    /// 用指定家族的默认板卡创建虚拟后端。
     pub fn new(family: ChipFamily) -> Self {
-        let spec = family.spec();
+        Self::with_board(board::default_board(family))
+    }
+
+    /// 用指定板级 profile 创建虚拟后端；基础表取自 `board.chip` 的芯片表。
+    pub fn with_board(board: &'static BoardProfile) -> Self {
+        let spec = board.chip.spec();
         // 引脚表与状态数组长度的一致性由家族表保证；这里在调试构建中守护该不变量。
         debug_assert!(
             spec.pins
@@ -58,7 +64,7 @@ impl VirtualGpio {
             spec.chip
         );
         Self {
-            family,
+            board,
             spec,
             pins: vec![VirtualPinState::default(); spec.slots],
         }
@@ -67,7 +73,7 @@ impl VirtualGpio {
     /// 用指定家族创建虚拟后端，并注入初始外部电平（P12：`--gpio-inputs`）。
     ///
     /// 每个引脚都经 [`VirtualGpio::set_external_level`] 的同一套校验
-    /// （存在/非保留），非法注入直接返回错误而不是留下半初始化状态。
+    /// （存在/非保留/板级生效表），非法注入直接返回错误而不是留下半初始化状态。
     /// 外部电平独立于配置：先注入、后 `gpio.config PIN in`，`gpio.read`
     /// 就能读到注入值。
     pub fn with_inputs(family: ChipFamily, inputs: &[(PinId, Level)]) -> Result<Self, GpioError> {
@@ -78,20 +84,37 @@ impl VirtualGpio {
         Ok(port)
     }
 
-    /// 当前家族。
+    /// 用指定板级 profile 创建虚拟后端并注入初始外部电平。
+    pub fn with_board_inputs(
+        board: &'static BoardProfile,
+        inputs: &[(PinId, Level)],
+    ) -> Result<Self, GpioError> {
+        let mut port = Self::with_board(board);
+        for &(pin, level) in inputs {
+            port.set_external_level(pin, level)?;
+        }
+        Ok(port)
+    }
+
+    /// 当前家族（取自板级 profile 的芯片）。
     pub fn family(&self) -> ChipFamily {
-        self.family
+        self.board.chip
+    }
+
+    /// 当前板级 profile。
+    pub fn board(&self) -> &'static BoardProfile {
+        self.board
     }
 
     /// 设置引脚的模拟外部输入电平。
     ///
-    /// 与真实硬件一致：引脚必须存在于当前家族表中，保留引脚拒绝。该状态独立
-    /// 于配置保存；输出模式下设置不会改变 describe/read 的结果，切回输入模式
-    /// 后立即生效。
+    /// 与真实硬件一致：引脚必须在当前板卡生效表中（隐藏/不存在拒绝），保留
+    /// 引脚拒绝。该状态独立于配置保存；输出模式下设置不会改变 describe/read
+    /// 的结果，切回输入模式后立即生效。
     pub fn set_external_level(&mut self, pin: PinId, level: Level) -> Result<(), GpioError> {
-        let spec = lookup(self.spec, pin)?;
-        ensure_operable(spec)?;
-        self.state_mut(spec)?.external_level = level;
+        let spec = self.resolve_pin_id(pin)?;
+        ensure_operable(&spec)?;
+        self.state_mut(&spec)?.external_level = level;
         Ok(())
     }
 
@@ -99,19 +122,19 @@ impl VirtualGpio {
     ///
     /// 测试/调试辅助接口：只做引脚存在性检查，**不**检查配置、方向或保留状态。
     pub fn external_level(&self, pin: PinId) -> Result<Level, GpioError> {
-        let spec = lookup(self.spec, pin)?;
-        Ok(self.state(spec)?.external_level)
+        let spec = self.resolve_pin_id(pin)?;
+        Ok(self.state(&spec)?.external_level)
     }
 
     /// 取得槽位状态；家族表损坏（槽位越界）时返回 Internal 错误而不是 panic。
-    fn state(&self, spec: &'static PinSpec) -> Result<&VirtualPinState, GpioError> {
+    fn state(&self, spec: &PinSpec) -> Result<&VirtualPinState, GpioError> {
         self.pins
             .get(usize::from(spec.slot))
             .ok_or_else(|| slot_out_of_range(spec))
     }
 
     /// 取得可变的槽位状态；家族表损坏（槽位越界）时返回 Internal 错误。
-    fn state_mut(&mut self, spec: &'static PinSpec) -> Result<&mut VirtualPinState, GpioError> {
+    fn state_mut(&mut self, spec: &PinSpec) -> Result<&mut VirtualPinState, GpioError> {
         self.pins
             .get_mut(usize::from(spec.slot))
             .ok_or_else(|| slot_out_of_range(spec))
@@ -151,7 +174,7 @@ pub fn parse_external_levels(
 }
 
 /// 槽位越界属于后端内部错误（协议错误码 Internal）。
-fn slot_out_of_range(spec: &'static PinSpec) -> GpioError {
+fn slot_out_of_range(spec: &PinSpec) -> GpioError {
     GpioError::backend(format!(
         "GPIO 后端错误：引脚 {} 的槽位 {} 越过状态数组",
         spec.id, spec.slot
@@ -163,15 +186,19 @@ impl GpioPort for VirtualGpio {
         self.spec
     }
 
+    fn board(&self) -> &'static BoardProfile {
+        self.board
+    }
+
     fn backend(&self) -> BackendKind {
         BackendKind::Virtual
     }
 
     fn configure(&mut self, pin: PinId, config: PinConfig) -> Result<(), GpioError> {
-        let spec = lookup(self.spec, pin)?;
+        let spec = self.resolve_pin_id(pin)?;
         // 防御性校验：保留/能力不满足时绝不修改状态（§16 不变量 4）。
-        validate_config(spec, &config)?;
-        let state = self.state_mut(spec)?;
+        validate_config(&spec, &config)?;
+        let state = self.state_mut(&spec)?;
         state.config = Some(config);
         // 输出锁存取配置中的初始电平；输入配置的 level 恒为 Low（由 resolve_config 保证）。
         state.output_level = config.level;
@@ -179,31 +206,32 @@ impl GpioPort for VirtualGpio {
     }
 
     fn read(&mut self, pin: PinId) -> Result<Level, GpioError> {
-        let spec = lookup(self.spec, pin)?;
-        let state = self.state(spec)?;
-        ensure_input_mode(spec, state.config)?;
+        let spec = self.resolve_pin_id(pin)?;
+        let state = self.state(&spec)?;
+        ensure_input_mode(&spec, state.config)?;
         Ok(state.external_level)
     }
 
     fn write(&mut self, pin: PinId, level: Level) -> Result<(), GpioError> {
-        let spec = lookup(self.spec, pin)?;
-        let state = self.state_mut(spec)?;
-        ensure_output_mode(spec, state.config)?;
+        let spec = self.resolve_pin_id(pin)?;
+        let state = self.state_mut(&spec)?;
+        ensure_output_mode(&spec, state.config)?;
         state.output_level = level;
         Ok(())
     }
 
     fn describe(&mut self, pin: PinId) -> Result<PinDescription, GpioError> {
-        let spec = lookup(self.spec, pin)?;
-        let state = self.state(spec)?;
+        let spec = self.resolve_pin_id(pin)?;
+        let state = self.state(&spec)?;
+        let config = state.config;
         // 输入模式取外部电平，输出模式取锁存电平；未配置为 None。
-        let level = state.config.map(|config| match config.direction {
+        let level = config.map(|config| match config.direction {
             Direction::Output => state.output_level,
             Direction::Input => state.external_level,
         });
         Ok(PinDescription {
             spec,
-            config: state.config,
+            config,
             level,
         })
     }

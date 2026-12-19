@@ -130,8 +130,12 @@ async fn entry() -> Result<(), BoxError> {
         .filter(|arg| !arg.trim().is_empty() && args.next().is_none())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
 
-    let (model, agent_config) = model_config()?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "set DEEPSEEK_API_KEY"))?;
+    let (model, agent_config) = model_config()?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "set SEKAI_LLM_API_KEY or DEEPSEEK_API_KEY",
+        )
+    })?;
     let host = AgentHost::new();
     let workspace = host.open_workspace(&path, model).await?;
     let result = workspace.run(&goal, agent_config, None, CancelToken::new());
@@ -160,7 +164,9 @@ fn model_config() -> Result<Option<(LlmConfig, AgentConfig)>, BoxError> {
     let Some(key) = config.api_key else {
         return Ok(None);
     };
+    let api = config.api;
     let mut model = LlmConfig::new(config.base_url, config.model, key);
+    model.api = api;
     model.timeout = Duration::from_millis(config.http_timeout_ms);
     model.reasoning_effort = config.reasoning_effort;
     Ok(Some((model, agent_config)))

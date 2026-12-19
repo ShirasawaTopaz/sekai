@@ -7,9 +7,10 @@
 //! - 键/值大小写不敏感，引脚名规范化输出（`IO4` / `PA5`）；
 //! - 多行结果用换行分隔且末尾不带换行；
 //! - `config`/`read`/`write` 的结果是单行空格分隔的 `key=value`；
+//! - `check` 无参数输出多行板级诊断，带引脚输出单行配置 dry-run；
 //! - `info help` 是唯一非 `key=value` 的结果，固定自描述文本。
 //!
-//! 四个工具共享同一个端口句柄：默认 `Rc<RefCell<P>>`（宿主单线程），
+//! 五个工具共享同一个端口句柄：默认 `Rc<RefCell<P>>`（宿主单线程），
 //! `send` 特性下改为 `Arc<critical_section::Mutex<RefCell<P>>>`，
 //! 使处理器可以跨线程移动、供 Embassy 异步运行时持有。
 
@@ -20,20 +21,28 @@ use alloc::vec::Vec;
 use sekai::sekai_tool::{RegistryError, ToolContext, ToolHandler, ToolRegistry};
 use sekai::sekai_wire::{CommandError, ErrorCode};
 
+use crate::check::validate_port;
 use crate::config::{ConfigRequest, Level, PinConfig, resolve_config};
-use crate::family::{FamilySpec, PinCaps, PinFlags, PinSpec};
+use crate::family::{PinCaps, PinFlags, PinSpec};
 use crate::pin::{PinId, Port};
 use crate::port::{GpioError, GpioPort};
 use crate::text;
 
 /// 本 crate 注册的全部工具名（按名称升序，与注册表遍历顺序一致）。
-pub const GPIO_TOOL_NAMES: [&str; 4] = ["gpio.config", "gpio.info", "gpio.read", "gpio.write"];
+pub const GPIO_TOOL_NAMES: [&str; 5] = [
+    "gpio.check",
+    "gpio.config",
+    "gpio.info",
+    "gpio.read",
+    "gpio.write",
+];
 
 /// `gpio.info help` 的固定自描述文本；末尾不带换行。
 ///
 /// 该文本是给 AI 的使用说明，属于对外契约的一部分，改动需同步更新文档与测试。
-pub const INFO_HELP: &str = "gpio tools v1\n\
+pub const INFO_HELP: &str = "gpio tools v2\n\
 info [help|PIN|port=A]\n\
+check [PIN] [in|out] [level=0|1] [pull=none|up|down] [open_drain=0|1]\n\
 config PIN [in|out] [level=0|1] [pull=none|up|down] [open_drain=0|1]\n\
 read PIN\n\
 write PIN 0|1\n\
@@ -91,6 +100,11 @@ where
     })
 }
 
+/// `gpio.check` 处理器。
+struct CheckTool<P> {
+    shared: SharedPort<P>,
+}
+
 /// `gpio.info` 处理器。
 struct InfoTool<P> {
     shared: SharedPort<P>,
@@ -109,6 +123,14 @@ struct ReadTool<P> {
 /// `gpio.write` 处理器。
 struct WriteTool<P> {
     shared: SharedPort<P>,
+}
+
+impl<P: GpioPort> ToolHandler for CheckTool<P> {
+    fn call(&mut self, ctx: &mut ToolContext<'_>) -> Result<Vec<u8>, CommandError> {
+        let args = text::args_text(ctx.args)?;
+        let result = with_port(&self.shared, |port| check(port, args))?;
+        text::finish_result(result)
+    }
 }
 
 impl<P: GpioPort> ToolHandler for InfoTool<P> {
@@ -181,23 +203,25 @@ fn info_token<P: GpioPort>(port: &mut P, token: &str) -> Result<Vec<u8>, GpioErr
     if let Some((key, value)) = text::split_key_value(token) {
         if text::key_eq(key, "port") {
             let target = text::parse_port(value)?;
-            return port_listing(port.spec(), target);
+            return port_listing(port, target);
         }
         return Err(GpioError::invalid(format!(
             "gpio.info 未知参数 {token}；用法见 gpio.info help"
         )));
     }
-    let spec = port.spec();
-    let pin = spec.resolve(token)?;
+    let pin = port.resolve_pin(token)?;
     pin_detail(port, pin)
 }
 
 /// 无参数摘要（计划 §5.3）：`key=value` 行，STM32 额外输出 `ports=`。
 fn summary<P: GpioPort>(port: &P) -> Vec<u8> {
     let spec = port.spec();
-    let family_summary = spec.summary();
+    let board = port.board();
+    let family_summary = board.summary_for(spec);
     let family = spec.family.as_str();
     let chip = spec.chip;
+    let board_id = board.id;
+    let package = board.package;
     let backend = port.backend().as_str();
     let pins = family_summary.pins;
     let labels = family_summary.labels;
@@ -209,6 +233,8 @@ fn summary<P: GpioPort>(port: &P) -> Vec<u8> {
     push_line(&mut out, "gpio=1");
     push_line(&mut out, &format!("family={family}"));
     push_line(&mut out, &format!("chip={chip}"));
+    push_line(&mut out, &format!("board={board_id}"));
+    push_line(&mut out, &format!("package={package}"));
     push_line(&mut out, &format!("backend={backend}"));
     if !spec.ports.is_empty() {
         let mut ports = String::new();
@@ -229,12 +255,13 @@ fn summary<P: GpioPort>(port: &P) -> Vec<u8> {
 }
 
 /// 单引脚详情（计划 §5.3）；未配置也允许，保留引脚同样可看原因。
-fn pin_detail<P: GpioPort>(port: &mut P, spec: &'static PinSpec) -> Result<Vec<u8>, GpioError> {
-    let description = port.describe(spec.id)?;
-    let label = spec.id;
-    let caps = caps_text(spec.caps);
-    let flags = flags_text(spec.flags);
-    let note = spec.note.trim();
+fn pin_detail<P: GpioPort>(port: &mut P, pin: PinSpec) -> Result<Vec<u8>, GpioError> {
+    let description = port.describe(pin.id)?;
+    let effective = description.spec;
+    let label = effective.id;
+    let caps = caps_text(effective.caps);
+    let flags = flags_text(effective.flags);
+    let note = effective.note.trim();
     let configured = u8::from(description.config.is_some());
 
     let mut out = String::new();
@@ -263,8 +290,9 @@ fn pin_detail<P: GpioPort>(port: &mut P, spec: &'static PinSpec) -> Result<Vec<u
     Ok(out.into_bytes())
 }
 
-/// STM32 端口列表（计划 §5.3）：首行 `port=A`，之后每个表内引脚一行。
-fn port_listing(spec: &'static FamilySpec, target: Port) -> Result<Vec<u8>, GpioError> {
+/// STM32 端口列表（计划 §5.3）：首行 `port=A`，之后每个生效表内引脚一行。
+fn port_listing<P: GpioPort>(port: &P, target: Port) -> Result<Vec<u8>, GpioError> {
+    let spec = port.spec();
     if spec.ports.is_empty() {
         return Err(GpioError::invalid(format!(
             "{} 家族没有端口；请使用 gpio.info PIN 查看单个引脚",
@@ -288,12 +316,105 @@ fn port_listing(spec: &'static FamilySpec, target: Port) -> Result<Vec<u8>, Gpio
         if pin_port != target {
             continue;
         }
-        let label = pin.id;
-        let caps = caps_text(pin.caps);
-        let flags = flags_text(pin.flags);
+        let effective = match port.board().resolve_id_in(spec, pin.id) {
+            Ok(effective) => effective,
+            Err(GpioError::UnknownPin(_)) => continue,
+            Err(error) => return Err(error),
+        };
+        let label = effective.id;
+        let caps = caps_text(effective.caps);
+        let flags = flags_text(effective.flags);
         push_line(&mut out, &format!("{label} caps={caps} flags={flags}"));
     }
     Ok(out.into_bytes())
+}
+
+/// `gpio.check`：无参数板级诊断；带引脚执行配置 dry-run（只读）。
+fn check<P: GpioPort>(port: &mut P, args: &str) -> Result<Vec<u8>, GpioError> {
+    let tokens: Vec<&str> = text::tokens(args).collect();
+    let Some((pin_token, options)) = tokens.split_first() else {
+        return Ok(check_board(port));
+    };
+    let pin = port.resolve_pin(pin_token)?;
+    let request = parse_config_request(options, "gpio.check")?;
+    let current = port.describe(pin.id)?.config;
+    let resolved = resolve_config(&pin, current, &request)?;
+    let warnings = check_warnings(port, &pin);
+    let mut line = format_config(pin.id, &resolved);
+    line.push_str(&format!(" warnings={warnings}"));
+    Ok(line.into_bytes())
+}
+
+/// 无参数 `gpio.check`：板级/家族诊断（不修改状态）。
+fn check_board<P: GpioPort>(port: &P) -> Vec<u8> {
+    let spec = port.spec();
+    let board = port.board();
+    let report = validate_port(port);
+    let errors = report.errors().count();
+    let warnings = report.warnings().count();
+
+    let mut out = String::new();
+    push_line(&mut out, "gpio=1");
+    push_line(&mut out, &format!("board={}", board.id));
+    push_line(&mut out, &format!("board_name={}", board.name));
+    push_line(&mut out, &format!("chip={}", spec.chip));
+    push_line(&mut out, &format!("package={}", board.package));
+    if !board.bootloader.is_empty() {
+        push_line(&mut out, &format!("bootloader={}", board.bootloader));
+    }
+    push_line(&mut out, &format!("backend={}", port.backend().as_str()));
+    push_line(&mut out, &format!("errors={errors}"));
+    push_line(&mut out, &format!("warnings={warnings}"));
+    for issue in &report.issues {
+        push_line(
+            &mut out,
+            &format!(
+                "{}={} {}",
+                issue.severity.as_str(),
+                issue.code,
+                issue.message
+            ),
+        );
+    }
+    out.into_bytes()
+}
+
+/// `gpio.check PIN ...` 的 warning 列表：风险标志 + 板级 Advisory 外设。
+fn check_warnings<P: GpioPort>(port: &P, pin: &PinSpec) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let flags = pin.flags;
+    if flags.strap {
+        tokens.push(String::from("strap"));
+    }
+    if flags.uart0 {
+        tokens.push(String::from("uart0"));
+    }
+    if flags.psram {
+        tokens.push(String::from("psram"));
+    }
+    if flags.swd {
+        tokens.push(String::from("swd"));
+    }
+    if flags.jtag {
+        tokens.push(String::from("jtag"));
+    }
+    if flags.osc {
+        tokens.push(String::from("osc"));
+    }
+    if flags.boot {
+        tokens.push(String::from("boot"));
+    }
+    for name in port.board().warnings_for(pin.id) {
+        let token = format!("peripheral:{name}");
+        if !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    }
+    if tokens.is_empty() {
+        String::from("none")
+    } else {
+        tokens.join(",")
+    }
 }
 
 /// `gpio.config`：部分更新、裸方向/键值、重复键报错。
@@ -302,12 +423,12 @@ fn config<P: GpioPort>(port: &mut P, args: &str) -> Result<Vec<u8>, GpioError> {
     let Some((pin_token, options)) = tokens.split_first() else {
         return Err(config_usage());
     };
-    let spec = port.spec();
-    let pin = spec.resolve(pin_token)?;
-    let request = parse_config_request(options)?;
+    let pin = port.resolve_pin(pin_token)?;
+    let request = parse_config_request(options, "gpio.config")?;
     let current = port.describe(pin.id)?.config;
-    let resolved = resolve_config(pin, current, &request)?;
+    let resolved = resolve_config(&pin, current, &request)?;
     port.configure(pin.id, resolved)?;
+    port.verify_config(pin.id, &resolved)?;
     Ok(format_config(pin.id, &resolved).into_bytes())
 }
 
@@ -317,15 +438,15 @@ fn config_usage() -> GpioError {
 }
 
 /// 参数重复时的统一错误。
-fn duplicate_argument(name: &str) -> GpioError {
-    GpioError::invalid(format!("gpio.config 参数重复：{name}"))
+fn duplicate_argument(tool: &str, name: &str) -> GpioError {
+    GpioError::invalid(format!("{tool} 参数重复：{name}"))
 }
 
-/// 解析 `gpio.config` 的裸方向与键值参数。
+/// 解析 `gpio.config` / `gpio.check` 的裸方向与键值参数。
 ///
 /// 裸方向 `in/input/out/output` 最多一个；键 `dir|direction`、
 /// `level|init`、`pull`、`open_drain|od` 各最多一次。
-fn parse_config_request(options: &[&str]) -> Result<ConfigRequest, GpioError> {
+fn parse_config_request(options: &[&str], tool: &str) -> Result<ConfigRequest, GpioError> {
     let mut request = ConfigRequest::new();
     let mut direction_seen = false;
     let mut level_seen = false;
@@ -335,12 +456,10 @@ fn parse_config_request(options: &[&str]) -> Result<ConfigRequest, GpioError> {
     for token in options {
         let Some((key, value)) = text::split_key_value(token) else {
             let direction = text::parse_direction(token).map_err(|_| {
-                GpioError::invalid(format!(
-                    "gpio.config 未知参数 {token}；用法见 gpio.info help"
-                ))
+                GpioError::invalid(format!("{tool} 未知参数 {token}；用法见 gpio.info help"))
             })?;
             if direction_seen {
-                return Err(duplicate_argument("方向"));
+                return Err(duplicate_argument(tool, "方向"));
             }
             request.direction = Some(direction);
             direction_seen = true;
@@ -349,31 +468,31 @@ fn parse_config_request(options: &[&str]) -> Result<ConfigRequest, GpioError> {
 
         if text::key_eq(key, "dir") || text::key_eq(key, "direction") {
             if direction_seen {
-                return Err(duplicate_argument("dir/direction"));
+                return Err(duplicate_argument(tool, "dir/direction"));
             }
             request.direction = Some(text::parse_direction(value)?);
             direction_seen = true;
         } else if text::key_eq(key, "level") || text::key_eq(key, "init") {
             if level_seen {
-                return Err(duplicate_argument("level/init"));
+                return Err(duplicate_argument(tool, "level/init"));
             }
             request.level = Some(text::parse_level(value)?);
             level_seen = true;
         } else if text::key_eq(key, "pull") {
             if pull_seen {
-                return Err(duplicate_argument("pull"));
+                return Err(duplicate_argument(tool, "pull"));
             }
             request.pull = Some(text::parse_pull(value)?);
             pull_seen = true;
         } else if text::key_eq(key, "open_drain") || text::key_eq(key, "od") {
             if open_drain_seen {
-                return Err(duplicate_argument("open_drain/od"));
+                return Err(duplicate_argument(tool, "open_drain/od"));
             }
             request.open_drain = Some(text::parse_bool(value)?);
             open_drain_seen = true;
         } else {
             return Err(GpioError::invalid(format!(
-                "gpio.config 未知键 {key}；用法见 gpio.info help"
+                "{tool} 未知键 {key}；用法见 gpio.info help"
             )));
         }
     }
@@ -392,8 +511,7 @@ fn format_config(pin: PinId, config: &PinConfig) -> String {
 /// `gpio.read`：只允许输入模式。
 fn read<P: GpioPort>(port: &mut P, args: &str) -> Result<Vec<u8>, GpioError> {
     let tokens: Vec<&str> = text::tokens(args).collect();
-    let spec = port.spec();
-    let pin = single_pin_argument(spec, &tokens, "gpio.read")?;
+    let pin = single_pin_argument(port, &tokens, "gpio.read")?;
     let level = port.read(pin.id)?;
     Ok(format_level_line(pin.id, level))
 }
@@ -406,25 +524,25 @@ fn write<P: GpioPort>(port: &mut P, args: &str) -> Result<Vec<u8>, GpioError> {
             "gpio.write 需要引脚和电平；用法见 gpio.info help",
         ));
     };
-    let spec = port.spec();
-    let pin = spec.resolve(pin_token)?;
+    let pin = port.resolve_pin(pin_token)?;
     let level = text::parse_level(level_token)?;
     port.write(pin.id, level)?;
+    port.verify_level(pin.id, level)?;
     Ok(format_level_line(pin.id, level))
 }
 
-/// 从分词结果中取唯一引脚并解析到家族表项。
-fn single_pin_argument(
-    spec: &'static FamilySpec,
+/// 从分词结果中取唯一引脚并解析到板级生效表项。
+fn single_pin_argument<P: GpioPort>(
+    port: &P,
     tokens: &[&str],
     tool: &str,
-) -> Result<&'static PinSpec, GpioError> {
+) -> Result<PinSpec, GpioError> {
     let [pin_token] = tokens else {
         return Err(GpioError::invalid(format!(
             "{tool} 需要且仅需要一个引脚；用法见 gpio.info help"
         )));
     };
-    spec.resolve(pin_token)
+    port.resolve_pin(pin_token)
 }
 
 /// `read`/`write` 成功结果的单行文本。
@@ -470,7 +588,7 @@ where
     register_impl(registry, new_shared(port))
 }
 
-/// 用已有的共享句柄注册四个工具；[`register_tools`] 的公共实现。
+/// 用已有的共享句柄注册五个工具；[`register_tools`] 的公共实现。
 #[cfg(not(feature = "send"))]
 pub(crate) fn register_impl<P>(
     registry: &mut ToolRegistry,
@@ -481,27 +599,33 @@ where
 {
     registry.register(
         GPIO_TOOL_NAMES[0],
-        ConfigTool {
+        CheckTool {
             shared: shared.clone(),
         },
     )?;
     registry.register(
         GPIO_TOOL_NAMES[1],
-        InfoTool {
+        ConfigTool {
             shared: shared.clone(),
         },
     )?;
     registry.register(
         GPIO_TOOL_NAMES[2],
+        InfoTool {
+            shared: shared.clone(),
+        },
+    )?;
+    registry.register(
+        GPIO_TOOL_NAMES[3],
         ReadTool {
             shared: shared.clone(),
         },
     )?;
-    registry.register(GPIO_TOOL_NAMES[3], WriteTool { shared })?;
+    registry.register(GPIO_TOOL_NAMES[4], WriteTool { shared })?;
     Ok(())
 }
 
-/// 用已有的共享句柄注册四个工具；`send` 特性版本。
+/// 用已有的共享句柄注册五个工具；`send` 特性版本。
 #[cfg(feature = "send")]
 pub(crate) fn register_impl<P>(
     registry: &mut ToolRegistry,
@@ -512,23 +636,29 @@ where
 {
     registry.register(
         GPIO_TOOL_NAMES[0],
-        ConfigTool {
+        CheckTool {
             shared: shared.clone(),
         },
     )?;
     registry.register(
         GPIO_TOOL_NAMES[1],
-        InfoTool {
+        ConfigTool {
             shared: shared.clone(),
         },
     )?;
     registry.register(
         GPIO_TOOL_NAMES[2],
+        InfoTool {
+            shared: shared.clone(),
+        },
+    )?;
+    registry.register(
+        GPIO_TOOL_NAMES[3],
         ReadTool {
             shared: shared.clone(),
         },
     )?;
-    registry.register(GPIO_TOOL_NAMES[3], WriteTool { shared })?;
+    registry.register(GPIO_TOOL_NAMES[4], WriteTool { shared })?;
     Ok(())
 }
 
@@ -560,11 +690,12 @@ mod tests {
 
     #[test]
     fn tool_names_are_stable() {
-        assert_eq!(GPIO_TOOL_NAMES.len(), 4);
-        assert_eq!(GPIO_TOOL_NAMES[0], "gpio.config");
-        assert_eq!(GPIO_TOOL_NAMES[1], "gpio.info");
-        assert_eq!(GPIO_TOOL_NAMES[2], "gpio.read");
-        assert_eq!(GPIO_TOOL_NAMES[3], "gpio.write");
+        assert_eq!(GPIO_TOOL_NAMES.len(), 5);
+        assert_eq!(GPIO_TOOL_NAMES[0], "gpio.check");
+        assert_eq!(GPIO_TOOL_NAMES[1], "gpio.config");
+        assert_eq!(GPIO_TOOL_NAMES[2], "gpio.info");
+        assert_eq!(GPIO_TOOL_NAMES[3], "gpio.read");
+        assert_eq!(GPIO_TOOL_NAMES[4], "gpio.write");
         assert!(!INFO_HELP.ends_with('\n'));
     }
 
@@ -593,6 +724,10 @@ mod tests {
     impl GpioPort for FakePort {
         fn spec(&self) -> &'static FamilySpec {
             self.spec
+        }
+
+        fn board(&self) -> &'static crate::board::BoardProfile {
+            crate::board::default_board(ChipFamily::Stm32F1)
         }
 
         fn configure(&mut self, _pin: PinId, _config: PinConfig) -> Result<(), GpioError> {

@@ -71,7 +71,7 @@ use crate::gateway::{GatewayHandle, WorkerGateway};
 use crate::http::StdHttpClient;
 use crate::json::Json;
 use crate::link_builder::{self, LinkOptions};
-use crate::llm::{self, LlmClient, LlmConfig};
+use crate::llm::{self, LlmApi, LlmClient, LlmConfig};
 use crate::prompt_server::{self, PromptCore};
 use crate::tools::{self, Policy};
 use crate::topic::TopicRoot;
@@ -117,12 +117,16 @@ pub struct ServeConfig {
     pub tool_timeout_ms: Option<u64>,
     /// Task 超时覆盖（绝对毫秒）。
     pub task_timeout_ms: Option<u64>,
-    /// DeepSeek API key（`prompt` 方法用；None/空 → `llm_unavailable`）。
+    /// LLM API 形态（prompt 方法用）。
+    pub api: LlmApi,
+    /// LLM API key（`prompt` 方法用；None/空 → `llm_unavailable`）。
     pub api_key: Option<String>,
-    /// OpenAI 兼容 base URL（prompt 方法用）。
+    /// API base URL（prompt 方法用）。
     pub base_url: String,
     /// 模型名（prompt 方法用）。
     pub model: String,
+    /// 思考/推理强度（prompt 方法用；None = 关闭）。
+    pub reasoning_effort: Option<String>,
     /// Agent 最大步数（prompt 方法用；请求 max_steps 可覆盖到 1..=32）。
     ///
     /// `None` = 不设上限（直连 PC Worker 的缺省；见 `config::Config::max_steps`）。
@@ -159,9 +163,11 @@ impl ServeConfig {
             default_ddl_ms: config.ddl_ms,
             tool_timeout_ms: config.timeout_ms,
             task_timeout_ms: config.timeout_ms,
+            api: config.api,
             api_key: config.api_key.clone(),
             base_url: config.base_url.clone(),
             model: config.model.clone(),
+            reasoning_effort: config.reasoning_effort.clone(),
             max_steps: config.max_steps,
             max_steps_auto: !config.max_steps_explicit(),
             temperature: 0.0,
@@ -185,9 +191,11 @@ impl ServeConfig {
             default_ddl_ms: config::DEFAULT_DDL_MS,
             tool_timeout_ms: None,
             task_timeout_ms: None,
+            api: LlmApi::DeepSeek,
             api_key: None,
             base_url: String::from(config::DEFAULT_BASE_URL),
             model: String::from(config::DEFAULT_MODEL),
+            reasoning_effort: None,
             // 测试/嵌入场景没有链路信息，取非 PC Worker 的保守默认（12）。
             max_steps: Some(config::DEFAULT_MAX_STEPS),
             // 默认不随运行期 link 自动改步数（显式行为更可控）；生产入口
@@ -1736,18 +1744,21 @@ fn build_prompt_hub(config: &ServeConfig, policy: Policy) -> Arc<PromptCore<LlmC
     let builder: Box<dyn Fn() -> Option<LlmClient> + Send + Sync> = if api_key.trim().is_empty() {
         Box::new(|| None::<LlmClient>)
     } else {
+        let api = config.api;
         let base_url = config.base_url.clone();
         let model = config.model.clone();
         let max_tokens = config.max_tokens;
         let temperature = config.temperature;
+        let reasoning_effort = config.reasoning_effort.clone();
         Box::new(move || {
             let llm_config = LlmConfig {
+                api,
                 base_url: base_url.clone(),
                 model: model.clone(),
                 api_key: api_key.clone(),
                 max_tokens,
                 temperature,
-                reasoning_effort: None,
+                reasoning_effort: reasoning_effort.clone(),
                 timeout: Duration::from_secs(llm::DEFAULT_TIMEOUT_SECS),
                 retry_base_ms: llm::DEFAULT_RETRY_BASE_MS,
                 max_retries: llm::DEFAULT_MAX_RETRIES,

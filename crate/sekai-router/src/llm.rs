@@ -1,18 +1,30 @@
-//! DeepSeek Chat Completions 客户端（OpenAI 兼容）。
+//! 多协议 LLM 客户端：DeepSeek 优化 / OpenAI 兼容 Chat Completions /
+//! OpenAI Responses API / Anthropic Messages API。
 //!
-//! 默认关闭 thinking 模式，保证 tool_choice 可以指定具体函数、输出可重复；
-//! 通过 [`LlmConfig::reasoning_effort`]（CLI 的 `SEKAI_ROUTER_REASONING_EFFORT`）
-//! 显式开启思考模式并指定强度（low/high/max 等），此时 `reasoning_content`
-//! 会随响应返回并由 agent 回传到后续 assistant 消息（带 tools 多轮必需）。
+//! - [`LlmApi::DeepSeek`]（默认，兼容既有配置）：OpenAI 兼容 Chat Completions，
+//!   并保留 DeepSeek 思考优化——默认关闭 thinking 模式（保证 tool_choice 可以
+//!   指定具体函数、输出可重复）；通过 [`LlmConfig::reasoning_effort`]
+//!   （CLI 的 `SEKAI_ROUTER_REASONING_EFFORT`）显式开启思考模式并指定强度
+//!   （low/high/max 等），此时 `reasoning_content` 会随响应返回并由 agent
+//!   回传到后续 assistant 消息（带 tools 多轮必需）。
+//! - [`LlmApi::OpenAi`]：通用 OpenAI 兼容 Chat Completions，不发送 DeepSeek
+//!   专有 `thinking` 字段，也不回传 `reasoning_content`。
+//! - [`LlmApi::OpenAiResponses`]：OpenAI Responses API（`POST {base}/responses`）。
+//! - [`LlmApi::Anthropic`]：Anthropic Messages API（`POST {base}/v1/messages`）。
+//!
 //! 传输层通过 HttpClient trait 注入：生产用 StdHttpClient，测试用 mock。
 //!
-//! 安全：API key 只作为 Authorization 请求头使用；LlmConfig 的手写 Debug 会
-//! 脱敏 key；所有错误消息都不包含 key 或 Authorization 内容。
+//! 安全：API key 只作为鉴权请求头使用（OpenAI/DeepSeek 为 Authorization Bearer，
+//! Anthropic 为 x-api-key）；LlmConfig 的手写 Debug 会脱敏 key；所有错误消息
+//! 都不包含 key 或鉴权头内容。
 //!
 //! 重试语义（计划 §5.1）：
 //! - 429 / 500 / 502 / 503 / 504 与可恢复的传输错误最多重试 max_retries 次；
 //! - 退避 retry_base_ms * 2^n（测试把 retry_base_ms 设为 0 即无等待）；
 //! - 401 / 402 / 403 / 400 等 4xx 与非网络错误不重试。
+
+mod anthropic;
+mod responses;
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -32,10 +44,77 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 90;
 pub const DEFAULT_RETRY_BASE_MS: u64 = 1_000;
 /// 默认最大重试次数。
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
+/// Anthropic API 版本请求头取值。
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// 错误消息最大展示字节数。
 const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 /// 单次退避的最大毫秒数（防止配置异常导致长时间睡眠）。
 const MAX_BACKOFF_MS: u64 = 60_000;
+
+/// LLM API 形态（协议 + DeepSeek 方言优化）。
+///
+/// 默认 [`LlmApi::DeepSeek`] 保持既有配置与 DeepSeek 思考优化完全兼容。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LlmApi {
+    /// DeepSeek：OpenAI 兼容 Chat Completions + thinking/reasoning_content 优化。
+    #[default]
+    DeepSeek,
+    /// 通用 OpenAI 兼容 Chat Completions（不发送 DeepSeek 专有字段）。
+    OpenAi,
+    /// OpenAI Responses API（`POST {base}/responses`）。
+    OpenAiResponses,
+    /// Anthropic Messages API（`POST {base}/v1/messages`）。
+    Anthropic,
+}
+
+impl LlmApi {
+    /// 从配置字符串解析（大小写不敏感，接受常见别名）。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "deepseek" | "deepseek-chat" => Some(Self::DeepSeek),
+            "openai" | "openai-chat" | "chat" | "chat-completions" | "openai-compatible"
+            | "compatible" => Some(Self::OpenAi),
+            "openai-responses" | "openai-response" | "responses" | "response" => {
+                Some(Self::OpenAiResponses)
+            }
+            "anthropic" | "claude" | "messages" => Some(Self::Anthropic),
+            _ => None,
+        }
+    }
+
+    /// 配置与日志使用的标准名称。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "deepseek",
+            Self::OpenAi => "openai",
+            Self::OpenAiResponses => "openai-responses",
+            Self::Anthropic => "anthropic",
+        }
+    }
+
+    /// 该接口缺省 base URL。
+    pub const fn default_base_url(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "https://api.deepseek.com",
+            Self::OpenAi | Self::OpenAiResponses => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com",
+        }
+    }
+
+    /// 该接口缺省模型名。
+    pub const fn default_model(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "deepseek-flash",
+            Self::OpenAi | Self::OpenAiResponses => "gpt-4o-mini",
+            Self::Anthropic => "claude-sonnet-4-20250514",
+        }
+    }
+
+    /// 是否启用 DeepSeek 方言优化（thinking 字段 / reasoning_content 回传）。
+    pub const fn is_deepseek(self) -> bool {
+        matches!(self, Self::DeepSeek)
+    }
+}
 
 /// 模型返回的 token 用量。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -132,7 +211,7 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     /// tool 消息对应的调用 id。
     pub tool_call_id: Option<String>,
-    /// 思考内容（默认关闭 thinking，通常为空）。
+    /// 思考内容（DeepSeek thinking / Anthropic thinking 块；默认关闭 thinking 时通常为空）。
     pub reasoning_content: Option<String>,
 }
 
@@ -239,7 +318,7 @@ pub struct ChatRequest {
     pub temperature: f64,
     /// 最大输出 token；0 表示使用 LlmConfig.max_tokens。
     pub max_tokens: u32,
-    /// 是否关闭 thinking（默认 true）。
+    /// 是否关闭 DeepSeek thinking 模式（默认 true；仅 DeepSeek 形态生效）。
     pub disable_thinking: bool,
 }
 
@@ -306,7 +385,9 @@ pub trait ChatClient {
 /// LlmClient 配置。
 #[derive(Clone)]
 pub struct LlmConfig {
-    /// base URL（不带 /chat/completions）。
+    /// API 形态（默认 DeepSeek，保持既有 DeepSeek 优化）。
+    pub api: LlmApi,
+    /// base URL（不含具体端点路径；Anthropic 允许末尾带 /v1）。
     pub base_url: String,
     /// 模型。
     pub model: String,
@@ -332,6 +413,7 @@ pub struct LlmConfig {
 impl fmt::Debug for LlmConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LlmConfig")
+            .field("api", &self.api.as_str())
             .field("base_url", &self.base_url)
             .field("model", &self.model)
             .field("api_key", &"<redacted>")
@@ -353,6 +435,7 @@ impl LlmConfig {
         api_key: impl Into<String>,
     ) -> Self {
         Self {
+            api: LlmApi::DeepSeek,
             base_url: base_url.into(),
             model: model.into(),
             api_key: api_key.into(),
@@ -365,16 +448,70 @@ impl LlmConfig {
         }
     }
 
-    /// chat completions URL。
+    /// 切换 API 形态（链式）。
+    pub fn with_api(mut self, api: LlmApi) -> Self {
+        self.api = api;
+        self
+    }
+
+    /// 按指定 API 形态构造默认配置。
+    pub fn for_api(
+        api: LlmApi,
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Self {
+        Self::new(base_url, model, api_key).with_api(api)
+    }
+
+    /// OpenAI 兼容 chat completions URL。
     pub fn chat_url(&self) -> String {
         let base = self.base_url.trim_end_matches('/');
         format!("{base}/chat/completions")
     }
 
-    /// models URL。
+    /// OpenAI Responses API URL。
+    pub fn responses_url(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        format!("{base}/responses")
+    }
+
+    /// Anthropic Messages API URL。
+    ///
+    /// base 末尾已带 `/v1` 时只追加 `/messages`，避免出现 `/v1/v1/messages`。
+    pub fn messages_url(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.ends_with("/v1") {
+            format!("{base}/messages")
+        } else {
+            format!("{base}/v1/messages")
+        }
+    }
+
+    /// 当前 API 形态的 chat 端点 URL。
+    pub fn endpoint_url(&self) -> String {
+        match self.api {
+            LlmApi::OpenAiResponses => self.responses_url(),
+            LlmApi::Anthropic => self.messages_url(),
+            LlmApi::DeepSeek | LlmApi::OpenAi => self.chat_url(),
+        }
+    }
+
+    /// models URL（按 API 形态；Anthropic 为 `/v1/models`）。
     pub fn models_url(&self) -> String {
         let base = self.base_url.trim_end_matches('/');
-        format!("{base}/models")
+        match self.api {
+            LlmApi::Anthropic => {
+                if base.ends_with("/v1") {
+                    format!("{base}/models")
+                } else {
+                    format!("{base}/v1/models")
+                }
+            }
+            LlmApi::DeepSeek | LlmApi::OpenAi | LlmApi::OpenAiResponses => {
+                format!("{base}/models")
+            }
+        }
     }
 }
 
@@ -437,13 +574,26 @@ impl LlmClient {
         Ok(models)
     }
 
-    /// 构造带 Authorization/Accept 与超时的请求。
+    /// 构造带鉴权/Accept 与超时的请求（按 API 形态选择鉴权头）。
     fn authorized_request(&self, method: &str, url: String) -> HttpRequest {
         let mut request = HttpRequest::new(method, url).timeout(self.config.timeout);
-        request.headers.push((
-            String::from("Authorization"),
-            format!("Bearer {}", self.config.api_key),
-        ));
+        match self.config.api {
+            LlmApi::Anthropic => {
+                request
+                    .headers
+                    .push((String::from("x-api-key"), self.config.api_key.clone()));
+                request.headers.push((
+                    String::from("anthropic-version"),
+                    String::from(ANTHROPIC_VERSION),
+                ));
+            }
+            LlmApi::DeepSeek | LlmApi::OpenAi | LlmApi::OpenAiResponses => {
+                request.headers.push((
+                    String::from("Authorization"),
+                    format!("Bearer {}", self.config.api_key),
+                ));
+            }
+        }
         request
             .headers
             .push((String::from("Accept"), String::from("application/json")));
@@ -509,14 +659,22 @@ impl ChatClient for LlmClient {
         if self.config.api_key.trim().is_empty() {
             return Err(LlmError::Config(String::from("缺少 API key")));
         }
-        let body = build_chat_body(&self.config, request)?;
-        let mut http = self.authorized_request("POST", self.config.chat_url());
+        let body = match self.config.api {
+            LlmApi::OpenAiResponses => responses::build_body(&self.config, request)?,
+            LlmApi::Anthropic => anthropic::build_body(&self.config, request)?,
+            LlmApi::DeepSeek | LlmApi::OpenAi => build_chat_body(&self.config, request)?,
+        };
+        let mut http = self.authorized_request("POST", self.config.endpoint_url());
         http = http.json_body(&body);
         let response = self.execute_with_retry(http)?;
         let text = response.body_text();
         let value = Json::parse(&text)
-            .map_err(|error| LlmError::Protocol(format!("chat 响应不是合法 JSON：{error}")))?;
-        parse_chat_response(&value)
+            .map_err(|error| LlmError::Protocol(format!("LLM 响应不是合法 JSON：{error}")))?;
+        match self.config.api {
+            LlmApi::OpenAiResponses => responses::parse_response(&value),
+            LlmApi::Anthropic => anthropic::parse_response(&value),
+            LlmApi::DeepSeek | LlmApi::OpenAi => parse_chat_response(&value),
+        }
     }
 }
 
@@ -524,11 +682,8 @@ impl ChatClient for LlmClient {
 // 请求序列化
 // ---------------------------------------------------------------------------
 
-/// 构造 chat completions 请求体。
-fn build_chat_body(config: &LlmConfig, request: &ChatRequest) -> Result<Json, LlmError> {
-    if request.messages.is_empty() {
-        return Err(LlmError::Config(String::from("messages 不能为空")));
-    }
+/// 解析请求模型名（请求覆盖 > 配置；空模型名为配置错误）。
+pub(super) fn resolve_model(config: &LlmConfig, request: &ChatRequest) -> Result<String, LlmError> {
     let model = if request.model.trim().is_empty() {
         config.model.clone()
     } else {
@@ -537,19 +692,46 @@ fn build_chat_body(config: &LlmConfig, request: &ChatRequest) -> Result<Json, Ll
     if model.trim().is_empty() {
         return Err(LlmError::Config(String::from("模型名不能为空")));
     }
-    let max_tokens = if request.max_tokens == 0 {
+    Ok(model)
+}
+
+/// 解析最大输出 token（0 = 使用配置默认值）。
+pub(super) fn resolve_max_tokens(config: &LlmConfig, request: &ChatRequest) -> u32 {
+    if request.max_tokens == 0 {
         config.max_tokens
     } else {
         request.max_tokens
-    };
-    let temperature = if request.temperature.is_finite() {
+    }
+}
+
+/// 解析温度（非有限值回退配置默认值）。
+pub(super) fn resolve_temperature(config: &LlmConfig, request: &ChatRequest) -> f64 {
+    if request.temperature.is_finite() {
         request.temperature
     } else {
         config.temperature
-    };
+    }
+}
+
+/// 构造 chat completions 请求体。
+///
+/// DeepSeek 形态保留 thinking/reasoning_effort 与 reasoning_content 回传；
+/// 通用 OpenAI 兼容形态不发送 DeepSeek 专有字段（仅透传 reasoning_effort）。
+fn build_chat_body(config: &LlmConfig, request: &ChatRequest) -> Result<Json, LlmError> {
+    if request.messages.is_empty() {
+        return Err(LlmError::Config(String::from("messages 不能为空")));
+    }
+    let model = resolve_model(config, request)?;
+    let max_tokens = resolve_max_tokens(config, request);
+    let temperature = resolve_temperature(config, request);
+    let deepseek = config.api.is_deepseek();
     let mut body = Json::object(Vec::new());
     body.set("model", Json::string(model));
-    let messages: Vec<Json> = request.messages.iter().map(message_json).collect();
+    let messages: Vec<Json> = request
+        .messages
+        .iter()
+        .map(|message| message_json(message, deepseek))
+        .collect();
     body.set("messages", Json::Array(messages));
     if !request.tools.is_empty() {
         let tools: Vec<Json> = request.tools.iter().map(tool_def_json).collect();
@@ -559,23 +741,28 @@ fn build_chat_body(config: &LlmConfig, request: &ChatRequest) -> Result<Json, Ll
     body.set("stream", Json::Bool(false));
     body.set("temperature", Json::float(temperature));
     body.set("max_tokens", Json::num(i64::from(max_tokens)));
-    if let Some(effort) = &config.reasoning_effort {
-        // 思考模式：默认开启时的显式形态 + 强度（DeepSeek 思考模式文档）。
-        body.set(
-            "thinking",
-            Json::object(vec![("type", Json::string("enabled"))]),
-        );
+    if deepseek {
+        if let Some(effort) = &config.reasoning_effort {
+            // 思考模式：默认开启时的显式形态 + 强度（DeepSeek 思考模式文档）。
+            body.set(
+                "thinking",
+                Json::object(vec![("type", Json::string("enabled"))]),
+            );
+            body.set("reasoning_effort", Json::string(effort.as_str()));
+        } else if request.disable_thinking {
+            body.set(
+                "thinking",
+                Json::object(vec![("type", Json::string("disabled"))]),
+            );
+        }
+    } else if let Some(effort) = &config.reasoning_effort {
+        // 通用 OpenAI 兼容接口：reasoning_effort 是标准顶层参数，不发 thinking。
         body.set("reasoning_effort", Json::string(effort.as_str()));
-    } else if request.disable_thinking {
-        body.set(
-            "thinking",
-            Json::object(vec![("type", Json::string("disabled"))]),
-        );
     }
     Ok(body)
 }
 
-fn message_json(message: &Message) -> Json {
+fn message_json(message: &Message, include_reasoning: bool) -> Json {
     let mut value = Json::object(Vec::new());
     value.set("role", Json::string(message.role.as_str()));
     match message.role {
@@ -588,7 +775,8 @@ fn message_json(message: &Message) -> Json {
                     value.set("content", Json::Null);
                 }
             }
-            if let Some(reasoning) = &message.reasoning_content
+            if include_reasoning
+                && let Some(reasoning) = &message.reasoning_content
                 && !reasoning.is_empty()
             {
                 value.set("reasoning_content", Json::string(reasoning.as_str()));
@@ -931,6 +1119,54 @@ mod tests {
     }
 
     #[test]
+    fn llm_api_parse_defaults_and_endpoint_urls() {
+        assert_eq!(LlmApi::parse(" DeepSeek "), Some(LlmApi::DeepSeek));
+        assert_eq!(LlmApi::parse("openai"), Some(LlmApi::OpenAi));
+        assert_eq!(LlmApi::parse("openai-compatible"), Some(LlmApi::OpenAi));
+        assert_eq!(LlmApi::parse("responses"), Some(LlmApi::OpenAiResponses));
+        assert_eq!(LlmApi::parse("claude"), Some(LlmApi::Anthropic));
+        assert_eq!(LlmApi::parse("nope"), None);
+        assert_eq!(LlmApi::default().default_model(), "deepseek-flash");
+        assert_eq!(
+            LlmApi::Anthropic.default_base_url(),
+            "https://api.anthropic.com"
+        );
+
+        let responses = LlmConfig::for_api(
+            LlmApi::OpenAiResponses,
+            "https://api.openai.com/v1",
+            "m",
+            "k",
+        );
+        assert_eq!(
+            responses.endpoint_url(),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(responses.models_url(), "https://api.openai.com/v1/models");
+
+        let anthropic =
+            LlmConfig::for_api(LlmApi::Anthropic, "https://api.anthropic.com", "m", "k");
+        assert_eq!(
+            anthropic.endpoint_url(),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic.models_url(),
+            "https://api.anthropic.com/v1/models"
+        );
+        let anthropic_v1 =
+            LlmConfig::for_api(LlmApi::Anthropic, "https://api.anthropic.com/v1/", "m", "k");
+        assert_eq!(
+            anthropic_v1.endpoint_url(),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_v1.models_url(),
+            "https://api.anthropic.com/v1/models"
+        );
+    }
+
+    #[test]
     fn body_has_disabled_thinking_and_auto_choice() {
         let body = build_chat_body(&config(), &request(vec![tool()])).unwrap();
         assert_eq!(
@@ -1071,7 +1307,7 @@ mod tests {
         );
 
         // 无文本时只输出图片 part；纯文本 user 仍保持字符串形态。
-        let image_only = message_json(&Message::user_with_images("", vec![image]));
+        let image_only = message_json(&Message::user_with_images("", vec![image]), false);
         let parts = image_only.get("content").and_then(Json::as_array).unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(

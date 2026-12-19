@@ -134,6 +134,9 @@ fn hello_then_task_full_flow() {
         );
     }
     assert!(hello.tools.iter().any(|tool| tool == "sekai.time"));
+    // 6 个内置工具 + 4 个 pc.* 工具；默认不含 GPIO。
+    assert_eq!(hello.tools.len(), 6 + 4, "Hello.tools = {:?}", hello.tools);
+    assert!(hello.tools.len() <= 16);
     for name in GPIO_TOOL_NAMES {
         assert!(
             !hello.tools.iter().any(|tool| tool == name),
@@ -184,6 +187,14 @@ fn tool_call_flow_with_virtual_gpio() {
         hello.tasks.iter().any(|name| name == "pc.exec"),
         "pc.exec 应在任务列表（Task 化后）"
     );
+    // 6 个内置工具 + 4 个 pc.* 工具 + 5 个 GPIO = 15，不超过运行时上限 16。
+    assert_eq!(
+        hello.tools.len(),
+        6 + 4 + GPIO_TOOL_NAMES.len(),
+        "Hello.tools = {:?}",
+        hello.tools
+    );
+    assert!(hello.tools.len() <= 16);
 
     // gpio.config：把 IO4 配置为输入。
     lp.router

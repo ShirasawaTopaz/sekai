@@ -3,7 +3,7 @@
 //! 复用 crate/sekai/tests/sekai_runtime.rs 的最小合成 harness 思路（测试时钟 +
 //! CONNECT/CONNACK + SUBSCRIBE/Hello/SUBACK + Stdin ToolCall），只使用公开 API，
 //! 不修改 sekai crate。ESP32、STM32F1、STM32F4 三种虚拟后端各跑一遍 gpio.* 契约，
-//! 并验证工具数量上限（6 个内置 + echo + 4 个 GPIO = 11，运行时上限 16）。
+//! 并验证工具数量上限（6 个内置 + echo + 5 个 GPIO = 12，运行时上限 16）。
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -84,10 +84,10 @@ fn demo_tasks() -> TaskRegistry {
     tasks
 }
 
-/// 与 PC Worker 等价的用户工具表：echo + 4 个 gpio.* + 指定数量的 dummy 工具。
+/// 与 PC Worker 等价的用户工具表：echo + 5 个 gpio.* + 指定数量的 dummy 工具。
 ///
-/// 工具总数 = 6 个内置工具 + 1 个 echo + 4 个 GPIO = 11；Runtime 要求
-/// 用户工具数 + 6 个内置工具不超过 16，即最多再加 5 个 dummy（用户 10 个）。
+/// 工具总数 = 6 个内置工具 + 1 个 echo + 5 个 GPIO = 12；Runtime 要求
+/// 用户工具数 + 6 个内置工具不超过 16，即最多再加 4 个 dummy（用户 10 个）。
 fn demo_tools(family: ChipFamily, dummy: usize) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     tools.register("echo", EchoTool).expect("注册 echo 工具");
@@ -351,7 +351,7 @@ fn failed_code(events: &[Stdout]) -> ErrorCode {
     failed_error(events).code
 }
 
-/// 断言 Hello 暴露 4 个 gpio.* 工具与 echo 任务：总工具数 11。
+/// 断言 Hello 暴露 5 个 gpio.* 工具与 echo 任务：总工具数 12。
 fn assert_gpio_hello(harness: &Harness) {
     let hello = harness.hello();
     assert_eq!(hello.worker_id, "demo");
@@ -360,7 +360,7 @@ fn assert_gpio_hello(harness: &Harness) {
         "Hello.tasks 应保留 echo 任务：{:?}",
         hello.tasks
     );
-    // 6 个内置工具 + echo + 4 个 GPIO = 11。
+    // 6 个内置工具 + echo + 5 个 GPIO = 12。
     assert_eq!(
         hello.tools.len(),
         6 + 1 + GPIO_TOOL_NAMES.len(),
@@ -387,11 +387,17 @@ fn esp32_virtual_gpio_tool_contract() {
     let mut harness = Harness::connected(ChipFamily::Esp32);
     assert_gpio_hello(&harness);
 
-    // gpio.info help：固定自描述文本覆盖四个工具语法。
+    // gpio.info help：固定自描述文本覆盖五个工具语法。
     let help = completed_text(&harness.tool_call("gpio.info", b"help"));
-    for token in ["gpio tools v1", "info", "config", "read", "write"] {
+    for token in ["gpio tools v2", "info", "check", "config", "read", "write"] {
         assert!(help.contains(token), "gpio.info help 缺少 {token}：{help}");
     }
+
+    // gpio.check：默认板卡零诊断、零警告。
+    let check = completed_text(&harness.tool_call("gpio.check", b""));
+    assert!(check.contains("board=esp32-generic"), "{check}");
+    assert!(check.contains("errors=0"), "{check}");
+    assert!(check.contains("warnings=0"), "{check}");
 
     // 无参数摘要：虚拟后端 + ESP32 引脚表。
     let summary = completed_text(&harness.tool_call("gpio.info", b""));
@@ -557,7 +563,7 @@ fn stm32f4_virtual_gpio_tool_contract() {
     }
 }
 
-/// 工具数量：Hello 总数 11；Runtime 上限为用户工具 + 6 个内置 <= 16。
+/// 工具数量：Hello 总数 12；Runtime 上限为用户工具 + 6 个内置 <= 16。
 #[test]
 fn tool_count_fits_runtime_limit() {
     for family in [ChipFamily::Esp32, ChipFamily::Stm32F1, ChipFamily::Stm32F4] {
@@ -570,15 +576,15 @@ fn tool_count_fits_runtime_limit() {
         );
     }
 
-    // 4 个 GPIO + echo = 5 个用户工具；再加 5 个 dummy 时用户 10 个、总数 16，
-    // 仍然合法；加第 6 个 dummy（用户 11 个）才超过上限。
-    for dummy in 0..=5 {
+    // 5 个 GPIO + echo = 6 个用户工具；再加 4 个 dummy 时用户 10 个、总数 16，
+    // 仍然合法；加第 5 个 dummy（用户 11 个）才超过上限。
+    for dummy in 0..=4 {
         assert!(
             build_runtime(ChipFamily::Esp32, dummy).is_ok(),
             "{dummy} 个 dummy 工具时 Runtime::new 应成功"
         );
     }
-    for dummy in 6..=8 {
+    for dummy in 5..=8 {
         match build_runtime(ChipFamily::Esp32, dummy) {
             Err(RuntimeError::InvalidConfig(message)) => {
                 assert!(message.contains("16"), "错误消息应提到上限 16：{message}");

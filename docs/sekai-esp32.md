@@ -438,7 +438,7 @@ loop {
 | Worker 反复重连 | WiFi 信号差、broker 不稳定、认证失败、供电掉电 | 看退避日志与重启次数；检查 `boot_id` 是否变化（变化说明芯片重启）。 |
 | 上电后反复重启/乱码 | 供电不足导致 brownout、波特率不对 | 换电源/加电容；串口 115200；必要时 `espflash --baud` 降速。 |
 | `gpio.*` 返回“已保留/仅支持输入” | 选到了 SPI flash/调试口/仅输入引脚 | 这是安全默认值；用 `gpio.info` 重新选引脚，参考 `docs/sekai-gpio.md` §3。 |
-| `运行时初始化失败：...工具...` | 工具数超过 16（用户工具 + 6 内置） | 减少用户工具；参考实现 ESP32 只注册 4 个 GPIO 工具（总数 10）。 |
+| `运行时初始化失败：...工具...` | 工具数超过 16（用户工具 + 6 内置） | 减少用户工具；参考实现 ESP32 只注册 5 个 GPIO 工具（总数 11）。 |
 | WiFi 初始化失败/堆不足 | `esp_alloc` 堆太小 | 增大 `#[ram(reclaimed)]` 堆大小并重新构建（见 §4.2）。 |
 | 时间戳为 0 | Worker 未校准（无 RTC） | 正常；Router 连接后用 `sekai.set_time` 校准，或容忍 `timestamp=0`。 |
 | Jump 后 Worker 回到原 broker | 目标不可达/被拒，运行时回退 | 检查目标 broker 与 `SEKAI_DEVICES`；这是预期回退，避免重试风暴（协议 §7.3）。 |
@@ -453,7 +453,7 @@ loop {
 
 - [ ] `cargo run -p sekai-build -- build` 与 `--release` 均通过。
 - [ ] 用 release 固件烧录后，串口依次看到 WiFi 连接、DHCP 地址、MQTT TCP 连接、`Worker ... 启动`。
-- [ ] broker 收到 retained Hello（订阅 `state` 主题），`tools` 包含 `gpio.config/gpio.info/gpio.read/gpio.write`。
+- [ ] broker 收到 retained Hello（订阅 `state` 主题），`tools` 包含 `gpio.check/gpio.config/gpio.info/gpio.read/gpio.write`。
 - [ ] 通过 MQTT 5 客户端发 `ToolCall gpio.info help`，返回的文本与 `docs/sekai-gpio.md` §5.2.4 逐字一致。
 - [ ] 发 `gpio.config IO2 out level=0`，再 `gpio.write IO2 1`，用板载 LED 或逻辑分析仪确认电平变化；
       再 `gpio.write IO2 0` 确认可以翻转（IO2 只是示例，换成你板子的 LED 引脚）。

@@ -2,8 +2,8 @@
 
 Sekai **Router**：常驻路由器进程。连接/监听 Worker 链路，维护 Worker 能力快照与
 生命周期（Hello/Offline、`boot_id`/`seq` 去重），把自然语言目标经 LLM
-（DeepSeek Chat Completions function tools）评估、拆解、派工给 Worker，并汇总
-结果。与 Worker 的关系见
+（默认 DeepSeek 优化，支持 OpenAI 兼容 / OpenAI Responses / Anthropic
+function tools）评估、拆解、派工给 Worker，并汇总结果。与 Worker 的关系见
 [docs/sekai-architecture.md](../../docs/sekai-architecture.md)。
 
 > **已知限制**：直连链路（stdio/TCP）同一时刻只支持 **1 个 Worker**（`DirectGateway`
@@ -61,13 +61,20 @@ LLM 评估/派工回路生成回答后按 `id` 回投。默认：交互/serve �
 --allow-write / --allow-tasks / --allow-admin
                                      解锁 GPIO 写与 pc.exec/pc.write / Task（含
                                      pc.job/pc.ask）/ 管理与其他工具（默认全关）
+--api <deepseek|openai|openai-responses|anthropic>  选择 LLM 接口（默认 deepseek）
 --model / --base-url / --max-steps / --ddl-ms / --timeout-ms / --wait-worker-ms
 --serve / --dry-run / --tui / --json / --trace <PATH> / -h / --version
 ```
 
-环境变量：`DEEPSEEK_API_KEY`（调 LLM 必需；也接受 `API_KEY`）、
-`DEEPSEEK_BASE_URL`（默认 `https://api.deepseek.com`）、`SEKAI_ROUTER_MODEL`
-（默认 `deepseek-flash`）、`SEKAI_LINK`、`SEKAI_LISTEN_ADDR`、`SEKAI_PROMPT_ADDR`、
+LLM 接口与环境变量：`SEKAI_LLM_API` 选择 `deepseek`（默认，OpenAI 兼容 +
+DeepSeek thinking/`reasoning_effort`/`reasoning_content` 优化）、`openai`
+（OpenAI 兼容 Chat Completions）、`openai-responses`（OpenAI Responses API）或
+`anthropic`（Anthropic Messages API）。API key 用 `SEKAI_LLM_API_KEY`，也兼容
+提供方变量 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`（及历史
+`API_KEY`）；base URL 用 `SEKAI_LLM_BASE_URL` 或对应提供方变量（及历史
+`BASE_URL`），缺省按接口取默认；模型用 `SEKAI_ROUTER_MODEL` / `SEKAI_LLM_MODEL`。
+
+其他环境变量：`SEKAI_LINK`、`SEKAI_LISTEN_ADDR`、`SEKAI_PROMPT_ADDR`、
 `SEKAI_MQTT_ADDR`、`SEKAI_MQTT_USERNAME/PASSWORD`、`SEKAI_TOPIC_ROOT`
 （默认 `sekai/v1`）、`SEKAI_WORKER_BIN`、`SEKAI_ROUTER_TRACE`，以及调参用的
 `SEKAI_MAX_STEPS` / `SEKAI_DDL_MS` / `SEKAI_TIMEOUT_MS` / `SEKAI_WAIT_WORKER_MS` /

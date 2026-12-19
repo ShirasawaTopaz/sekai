@@ -283,7 +283,7 @@ impl<C: ChatClient + Clone> PromptCore<C> {
             }
             None => Err(PromptRunError::new(
                 CODE_LLM_UNAVAILABLE,
-                "未配置 LLM：缺少 API key（设置 DEEPSEEK_API_KEY 后重启）",
+                "未配置 LLM：缺少 API key（设置 SEKAI_LLM_API_KEY 或提供方 API key 后重启）",
             )),
         }
     }

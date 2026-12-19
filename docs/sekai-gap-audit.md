@@ -413,7 +413,7 @@ C4（阶段目标文档改写）。C1（CI 扩展：fmt 门禁、Windows job、r
 ### P14 `host_registries` 与文档不符（低）✅
 
 - `crate/sekai-worker/README.md` 模块表写 `host_registries()` 提供"`pc.*` 工具/任务"，
-  实际它是 4 个 gpio 工具 + `echo`/`sleep`（Router 测试用）；PC agent 能力在
+  实际它是 5 个 gpio 工具（M1 后；审计时为 4 个）+ `echo`/`sleep`（Router 测试用）；PC agent 能力在
   `agent_registries*`。
 - 建议：修正文档（或删掉这个仅测试用的入口）。
 

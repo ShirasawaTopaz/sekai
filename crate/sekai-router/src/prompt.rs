@@ -41,12 +41,24 @@ pub fn system_prompt(workers: &[WorkerInfo], policy: &Policy) -> String {
     if gpio_available(workers) {
         out.push_str("## GPIO 标准流程\n");
         out.push_str("1. 需要语法说明或首次操作：调用 gpio.info help。\n");
-        out.push_str(
-            "2. 调用 gpio.info 获取 family/chip/backend/pins/labels/reserved/input_only/configured。\n",
-        );
-        out.push_str("3. 调用 gpio.info PIN 确认该引脚的 caps/flags/note/mode。\n");
-        out.push_str("4. 写操作前必须先配置方向：gpio.config PIN out level=0（优先低电平，除非用户明确要求高电平）。\n");
-        out.push_str("5. 输出：gpio.write PIN 0|1；输入：先 gpio.config PIN in [pull=up|down]，再 gpio.read PIN。\n");
+        let mut step = 2;
+        if gpio_check_available(workers) {
+            out.push_str(
+                "2. 先调用 gpio.check 做板级诊断（errors=0 才继续），必要时用 gpio.check PIN ... 只读 dry-run 检查配置 warnings。\n",
+            );
+            step = 3;
+        }
+        out.push_str(&format!(
+            "{step}. 调用 gpio.info 获取 family/chip/board/package/backend/pins/labels/reserved/input_only/configured。\n"
+        ));
+        step += 1;
+        out.push_str(&format!(
+            "{step}. 调用 gpio.info PIN 确认该引脚的 caps/flags/note/mode。\n"
+        ));
+        step += 1;
+        out.push_str(&format!("{step}. 写操作前必须先配置方向：gpio.config PIN out level=0（优先低电平，除非用户明确要求高电平）。\n"));
+        step += 1;
+        out.push_str(&format!("{step}. 输出：gpio.write PIN 0|1；输入：先 gpio.config PIN in [pull=up|down]，再 gpio.read PIN。\n"));
         out.push_str("- 保留引脚、仅输入引脚、UART0/strap/PSRAM 风险引脚：按Worker返回的错误处理，不要反复硬试；换引脚或如实报告。\n");
         out.push_str("- 不要凭猜测使用表外引脚；一切硬件状态以工具返回的结果为准。\n\n");
     }
@@ -116,6 +128,16 @@ fn gpio_available(workers: &[WorkerInfo]) -> bool {
     workers
         .iter()
         .any(|worker| worker.online && worker.tools.iter().any(|tool| tool.starts_with("gpio.")))
+}
+
+/// 在线 Worker 是否通告 `gpio.check`（M1 新工具）。
+///
+/// 旧 Worker 可能只有 `gpio.info/config/read/write`；仅在真的通告该工具时
+/// 才把 `gpio.check` 步骤写进流程，避免让模型调用不存在的工具。
+fn gpio_check_available(workers: &[WorkerInfo]) -> bool {
+    workers
+        .iter()
+        .any(|worker| worker.online && worker.tools.iter().any(|tool| tool == "gpio.check"))
 }
 
 /// 渲染带外前端的会话上下文段（追加到 system prompt 末尾）。
@@ -195,7 +217,11 @@ mod tests {
             firmware: String::from("1.2.3"),
             uptime_ms: 10,
             unix_ms: 20,
-            tools: vec![String::from("gpio.info"), String::from("gpio.write")],
+            tools: vec![
+                String::from("gpio.check"),
+                String::from("gpio.info"),
+                String::from("gpio.write"),
+            ],
             tasks: vec![String::from("echo")],
             workers: Vec::new(),
             active_tasks: Vec::new(),
@@ -213,6 +239,7 @@ mod tests {
             "worker_tool",
             "worker_task",
             "gpio.info help",
+            "gpio.check",
             "gpio.config",
             "gpio.write",
             "gpio.read",
@@ -247,6 +274,18 @@ mod tests {
         };
         let prompt = system_prompt(&[offline], &Policy::default());
         assert!(!prompt.contains("GPIO 标准流程"), "{prompt}");
+    }
+
+    #[test]
+    fn prompt_omits_gpio_check_when_worker_does_not_advertise_it() {
+        let legacy = WorkerInfo {
+            tools: vec![String::from("gpio.info"), String::from("gpio.write")],
+            ..worker("host-gpio", true)
+        };
+        let prompt = system_prompt(&[legacy], &Policy::default());
+        assert!(prompt.contains("GPIO 标准流程"), "{prompt}");
+        assert!(!prompt.contains("gpio.check"), "{prompt}");
+        assert!(prompt.contains("2. 调用 gpio.info"), "{prompt}");
     }
 
     #[test]
@@ -388,7 +427,7 @@ mod tests {
         let summary = worker_summary(&[worker("a", true), worker("b", false)]);
         assert!(summary.contains("- a：online"));
         assert!(summary.contains("- b：offline"));
-        assert!(summary.contains("tools=[gpio.info, gpio.write]"));
+        assert!(summary.contains("tools=[gpio.check, gpio.info, gpio.write]"));
         assert!(summary.contains("tasks=[echo]"));
         assert!(summary.contains("active_tasks=0"));
         let worker = WorkerInfo {

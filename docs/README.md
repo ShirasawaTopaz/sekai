@@ -12,7 +12,7 @@
 | [sekai-gap-audit.md](sekai-gap-audit.md) | 缺口审计：未实现/未闭环环节、证据、优先级与建议工作包；§0.4 记录本轮闭环结果 | 现行（B/K/P 已闭环，P13 实机置后） |
 | [sekai-protocol.md](sekai-protocol.md) | V1 控制平面协议全规范：编码约定、Stdin/Stdout 帧布局、命令/事件/错误码、MQTT 主题与 QoS/retain、Hello/Offline、服务端契约 | 现行（V1 冻结） |
 | [sekai-pc-agent.md](sekai-pc-agent.md) | PC agent：`pc.*` 工具/任务全表、prompt JSONL 协议（三方通用）、Router/Worker/插件配置清单、安全与防递归 | 现行 |
-| [sekai-gpio.md](sekai-gpio.md) | GPIO 抽象与 `gpio.*` 用户工具：家族引脚表、能力/保留标志、四个工具的语法、错误映射 | 现行（`--gpio` opt-in） |
+| [sekai-gpio.md](sekai-gpio.md) | GPIO 抽象与 `gpio.*` 用户工具：家族引脚表、板级 Profile/诊断校验、能力/保留标志、五个工具（含 `gpio.check`）语法、回读与错误映射 | 现行（`--gpio` opt-in） |
 | [sekai-esp32.md](sekai-esp32.md) | ESP32 固件指南：Xtensa 工具链安装、`sekai-build` 构建/烧录、WiFi/MQTT 参数、最小链路与排障 | 现行（阶段置后） |
 | [sekai-dsh-plugin.md](sekai-dsh-plugin.md) | Sekai × DSH 插件：双插件形态、serve JSONL 协议概览、安装配置 | 现行 |
 | [sekai-feishu.md](sekai-feishu.md) | 飞书对话入口（`--feishu`）：长连接协议契约、消息回路、绘图与图片发送、入站图片读取与多模态输入、安全模型、工作包与建连引导 skill | 现行 |

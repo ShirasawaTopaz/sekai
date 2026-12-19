@@ -60,7 +60,7 @@ You ─────────────▶ sekai-router ──────�
 | [crate/sekai](crate/sekai) | lib (no_std) | Core protocol library: V1 frame codec, Worker Runtime, DeviceList, clock abstraction, MQTT 5 client state machine. Zero IO dependencies, shared by every role. |
 | [crate/sekai-router](crate/sekai-router) | resident process | Connects to / listens for Workers, maintains Worker lifecycle (Hello/Offline, boot_id/seq dedup), LLM evaluation & dispatch, aggregates answers; also serves the prompt ingress (`--prompt-addr`). |
 | [crate/sekai-worker](crate/sekai-worker) | host process | PC Worker (**PC agent**): drives the Runtime for Tasks/ToolCalls, talks to the Router over a direct link (stdio/TCP), provides the `pc.*` shell/file capabilities and the `pc.ask` prompt channel; virtual GPIO is `--gpio` opt-in. |
-| [crate/sekai-gpio](crate/sekai-gpio) | lib (no_std) | Family-agnostic GPIO abstraction + `gpio.info/config/read/write` user tools; ESP32/STM32F1/F4 pin tables, real backends, and a host virtual backend (embedded demo behind `--gpio`). |
+| [crate/sekai-gpio](crate/sekai-gpio) | lib (no_std) | Family-agnostic GPIO abstraction + board profiles + `gpio.check/info/config/read/write` user tools (diagnostics, dry-run, write-back readback); ESP32/STM32F1/F4 pin tables, real backends, and a host virtual backend (embedded demo behind `--gpio`). |
 | [crate/sekai-embedded](crate/sekai-embedded) | firmware (gated by `esp32` feature) | Embedded Worker bootstrap (ESP32): MQTT transport, hardware time, real GPIO. **Deferred phase.** |
 | [crate/sekai-build](crate/sekai-build) | bin | Firmware build/flash orchestration (`build` / `flash`), serving the embedded Worker. |
 | [plugins/sekai-dsh](plugins/sekai-dsh) | DSH plugin bundle | Bridges `sekai-router --serve` and `sekai-worker connect` into DeepSeek Harness so a DSH session drives Workers directly; install it with the one-command script in [docs/sekai-dsh-plugin.md](docs/sekai-dsh-plugin.md) §1. The worker plugin adds an `autoConnect` switch (resume the last connected router) and `sekai_worker_connect` / `sekai_worker_disconnect` on-demand control, plus an opt-in Worker→DSH tool bridge (`dshTools`). |
@@ -71,10 +71,12 @@ You ─────────────▶ sekai-router ──────�
 ### Prerequisites
 
 - Rust **1.88+** (the workspace uses edition 2024; the code relies on let-chains, stable since 1.88); `cargo` on PATH.
-- `DEEPSEEK_API_KEY`: required whenever the LLM is actually invoked (validated
-  at startup in batch mode; the interactive REPL only needs it once you type a
-  goal; `pc.ask` and the prompt ingress need it too; `--dry-run` and link-only
-  `--serve` calls do not).
+- LLM API key: required whenever the LLM is actually invoked (validated at startup
+  in batch mode; the interactive REPL only needs it once you type a goal; `pc.ask`
+  and the prompt ingress need it too; `--dry-run` and link-only `--serve` calls do
+  not). Use `SEKAI_LLM_API_KEY`; provider variables `DEEPSEEK_API_KEY` /
+  `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` are also accepted, and `SEKAI_LLM_API`
+  selects the protocol (default `deepseek`).
 - No hardware required: the PC Worker is a **PC agent** — it executes local
   commands and file operations out of the box; virtual GPIO is optional via
   `--gpio esp32|stm32f1|stm32f4` (embedded demo).
@@ -105,7 +107,7 @@ activate automatic updates. The plugin targets **DSH 0.2.2-rc.3**. See the
 
 ```bash
 # Terminal 1: start the Router (interactive REPL)
-export DEEPSEEK_API_KEY=sk-...
+export SEKAI_LLM_API_KEY=sk-...   # DEEPSEEK_API_KEY is also accepted; select protocol with SEKAI_LLM_API
 ./target/release/sekai-router
 
 sekai> /start        # guided link wizard: pick 2 (tcp), Enter for default 127.0.0.1:7421
@@ -152,10 +154,11 @@ cross-goal context is retained).
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `DEEPSEEK_API_KEY` (or `API_KEY`) | DeepSeek API key | none (required for LLM) |
-| `DEEPSEEK_BASE_URL` (or `BASE_URL`) | OpenAI-compatible base URL | `https://api.deepseek.com` |
-| `SEKAI_ROUTER_MODEL` | Model name | `deepseek-flash` |
-| `SEKAI_ROUTER_REASONING_EFFORT` | Thinking effort: enables thinking and sends `reasoning_effort` (`minimal`/`low`/`medium`/`high`/`xhigh`/`max`/`ultra`; thinking stays off when unset) | unset (off) |
+| `SEKAI_LLM_API` | LLM protocol: `deepseek` (default, OpenAI-compatible + DeepSeek thinking optimizations) / `openai` (OpenAI-compatible Chat Completions) / `openai-responses` (OpenAI Responses API) / `anthropic` (Anthropic Messages API); also `--api` | `deepseek` |
+| `SEKAI_LLM_API_KEY` (or provider `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`, or legacy `API_KEY`) | LLM API key | none (required for LLM; generic wins) |
+| `SEKAI_LLM_BASE_URL` (or provider `DEEPSEEK_BASE_URL` / `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`, or legacy `BASE_URL`) | LLM base URL | per protocol: `deepseek`=`https://api.deepseek.com`; `openai`/`openai-responses`=`https://api.openai.com/v1`; `anthropic`=`https://api.anthropic.com` |
+| `SEKAI_ROUTER_MODEL` (or `SEKAI_LLM_MODEL`) | Model name | per protocol: `deepseek`=`deepseek-flash`; `openai`/`openai-responses`=`gpt-4o-mini`; `anthropic`=`claude-sonnet-4-20250514` |
+| `SEKAI_ROUTER_REASONING_EFFORT` | Reasoning effort (`minimal`/`low`/`medium`/`high`/`xhigh`/`max`/`ultra`): `deepseek` enables `thinking`+`reasoning_effort`; `openai` sends `reasoning_effort`; `openai-responses` sends `reasoning.effort`; thinking stays off when unset | unset (off) |
 | `SEKAI_LINK` | Link type `mqtt`/`stdio`/`tcp` | `mqtt` |
 | `SEKAI_LISTEN_ADDR` | TCP listen address | `127.0.0.1:7421` |
 | `SEKAI_PROMPT_ADDR` | Router prompt ingress address (`HOST:PORT`/`off`; interactive/serve default `127.0.0.1:7422`, batch default `off`) | see left |
@@ -212,7 +215,7 @@ self-explanatory.
 | [docs/sekai-gap-audit.md](docs/sekai-gap-audit.md) | Gap audit: what is unimplemented / not closed-loop, with evidence, priorities and suggested work packages | Anyone scoping, sequencing or accepting work |
 | [docs/sekai-protocol.md](docs/sekai-protocol.md) | V1 control-plane protocol: frames, topics, QoS/retain, Hello, error codes | Protocol implementers, link debuggers |
 | [docs/sekai-pc-agent.md](docs/sekai-pc-agent.md) | PC agent: full `pc.*` tool/task table, prompt JSONL protocol, DSH tool bridge (`--dsh-tools`), three-party config, security | PC Worker users, plugin/client implementers |
-| [docs/sekai-gpio.md](docs/sekai-gpio.md) | GPIO abstraction, pin tables, `gpio.*` tool syntax & AI call flow (embedded demo behind `--gpio`) | Board-level devs, GPIO integrators |
+| [docs/sekai-gpio.md](docs/sekai-gpio.md) | GPIO abstraction, pin tables, board profiles, `gpio.*` tool syntax & AI call flow (embedded demo behind `--gpio`) | Board-level devs, GPIO integrators |
 | [docs/sekai-esp32.md](docs/sekai-esp32.md) | ESP32 firmware: toolchain, build & flash, WiFi/MQTT link, troubleshooting | Firmware devs |
 | [docs/sekai-dsh-plugin.md](docs/sekai-dsh-plugin.md) | Sekai × DSH plugin topology and the serve protocol at a glance | DSH users, plugin implementers |
 | [docs/sekai-feishu.md](docs/sekai-feishu.md) | Feishu (Lark) chat entry `--feishu`: long-connection protocol, message loop, security model, setup skill | Feishu integrators, Router implementers |

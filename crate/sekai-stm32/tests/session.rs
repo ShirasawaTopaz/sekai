@@ -129,11 +129,20 @@ fn duplicates_preserve_session_and_old_packets_cannot_write_after_reconnect() {
     let replies = exchange(&mut worker, Kind::Open, 1, &[]);
     let hello = Stdout::decode(&replies[0].1).unwrap();
     assert_eq!(hello.boot_id, 1);
-    assert_eq!(Hello::decode(&hello.payload).unwrap().tools.len(), 4);
+    assert_eq!(Hello::decode(&hello.payload).unwrap().tools.len(), 5);
     assert_eq!(
         call(&mut worker, 1, 1, "gpio.config", b"PB0 out level=1").phase,
         Phase::Completed
     );
+    let summary = call(&mut worker, 1, 3, "gpio.info", b"");
+    assert!(
+        String::from_utf8_lossy(&summary.payload)
+            .contains("board=stm32f103c8-blue-pill-loopback\n")
+    );
+    let check = call(&mut worker, 1, 4, "gpio.check", b"");
+    let check = String::from_utf8_lossy(&check.payload);
+    assert!(check.contains("errors=0\n"), "{check}");
+    assert!(check.contains("warnings=0"), "{check}");
 
     assert_eq!(
         exchange(&mut worker, Kind::Open, 1, &[]),

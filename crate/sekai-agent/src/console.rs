@@ -569,12 +569,13 @@ async fn set_model(
     if key.is_empty() || key.len() > 512 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            "请输入有效的 DeepSeek API Key".into(),
+            "请输入有效的 API Key".into(),
         ));
     }
     let config = sekai_router::config::Config::from_env()
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error.to_string()))?;
     let mut model = LlmConfig::new(config.base_url.clone(), config.model.clone(), key);
+    model.api = config.api;
     model.timeout = std::time::Duration::from_millis(config.http_timeout_ms);
     model.reasoning_effort = config.reasoning_effort.clone();
     let options = AgentConfig {
@@ -762,7 +763,7 @@ async fn start(
     if input.model.is_none() && model.is_none() {
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
-            "请选择插件模型或在启动前配置 DEEPSEEK_API_KEY".into(),
+            "请选择插件模型或在启动前配置 API key（SEKAI_LLM_API_KEY 或提供方 API key）".into(),
         ));
     }
     if input.allow_changes {

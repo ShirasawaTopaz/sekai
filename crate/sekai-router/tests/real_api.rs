@@ -37,8 +37,8 @@ use sekai_router::control::{CommandKind, CommandRequest, CommandResult};
 use sekai_router::gateway::{CommandReceipt, GatewayError, WorkerGateway};
 use sekai_router::http::StdHttpClient;
 use sekai_router::llm::{
-    ChatClient, ChatRequest, ChatResponse, LlmClient, LlmConfig, LlmError, Message, ToolChoice,
-    Usage,
+    ChatClient, ChatRequest, ChatResponse, LlmApi, LlmClient, LlmConfig, LlmError, Message,
+    ToolChoice, Usage,
 };
 use sekai_router::tools::{self, ParsedCall, Policy};
 use sekai_router::trace::TraceWriter;
@@ -83,23 +83,28 @@ fn real_config(test: &str) -> Option<LlmConfig> {
         eprintln!("[{test}] skip：真实 API 测试默认不运行（设置 SEKAI_REAL_API=1 才启用）");
         return None;
     }
-    let api_key = match env::var("DEEPSEEK_API_KEY") {
+    let api = env::var("SEKAI_LLM_API")
+        .ok()
+        .and_then(|value| LlmApi::parse(&value))
+        .unwrap_or(LlmApi::DeepSeek);
+    let api_key = match env::var("SEKAI_LLM_API_KEY").or_else(|_| env::var("DEEPSEEK_API_KEY")) {
         Ok(value) if !value.trim().is_empty() => value,
         _ => {
-            eprintln!("[{test}] skip：缺少 DEEPSEEK_API_KEY");
+            eprintln!("[{test}] skip：缺少 DEEPSEEK_API_KEY / SEKAI_LLM_API_KEY");
             return None;
         }
     };
-    let base_url = env::var("DEEPSEEK_BASE_URL")
+    let base_url = env::var("SEKAI_LLM_BASE_URL")
+        .or_else(|_| env::var("DEEPSEEK_BASE_URL"))
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| String::from("https://api.deepseek.com"));
+        .unwrap_or_else(|| String::from(api.default_base_url()));
     let model = env::var("SEKAI_ROUTER_MODEL")
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| String::from("deepseek-flash"));
+        .unwrap_or_else(|| String::from(api.default_model()));
     let http = StdHttpClient::new();
     let helper = http.https_helper_name();
     if helper.is_none() && base_url.starts_with("https://") {
@@ -108,6 +113,7 @@ fn real_config(test: &str) -> Option<LlmConfig> {
     }
     eprintln!("[{test}] base_url={base_url} model={model} https_helper={helper:?}");
     Some(LlmConfig {
+        api,
         base_url,
         model,
         api_key,

@@ -10,6 +10,7 @@ use core::fmt;
 
 use sekai::sekai_wire::{CommandError, ErrorCode};
 
+use crate::board::BoardProfile;
 use crate::config::{Direction, Level, PinConfig};
 use crate::family::{FamilySpec, PinSpec};
 use crate::pin::PinId;
@@ -36,8 +37,8 @@ impl BackendKind {
 /// 单个引脚的描述快照。
 #[derive(Debug, Clone)]
 pub struct PinDescription {
-    /// 引脚表项。
-    pub spec: &'static PinSpec,
+    /// 引脚表项（已叠加板级覆盖的生效表项）。
+    pub spec: PinSpec,
     /// 当前配置；未配置为 `None`。
     pub config: Option<PinConfig>,
     /// 当前电平：输入读 IDR，输出读锁存/ODR；未配置为 `None`。
@@ -46,12 +47,25 @@ pub struct PinDescription {
 
 /// 家族无关的 GPIO 端口。
 pub trait GpioPort {
-    /// 引脚表。
+    /// 引脚表（芯片基础表）。
     fn spec(&self) -> &'static FamilySpec;
+
+    /// 板级 profile（叠加在基础表之上）。
+    fn board(&self) -> &'static BoardProfile;
 
     /// 后端种类；默认是硬件。
     fn backend(&self) -> BackendKind {
         BackendKind::Hardware
+    }
+
+    /// 按用户输入解析引脚，并返回叠加板级覆盖后的生效表项。
+    fn resolve_pin(&self, text: &str) -> Result<PinSpec, GpioError> {
+        self.board().resolve_in(self.spec(), text)
+    }
+
+    /// 按引脚标识解析生效表项（应用板级覆盖/隐藏/保留外设）。
+    fn resolve_pin_id(&self, id: PinId) -> Result<PinSpec, GpioError> {
+        self.board().resolve_id_in(self.spec(), id)
     }
 
     /// 应用一份**已经校验过**的配置。
@@ -72,6 +86,36 @@ pub trait GpioPort {
     /// 已配置引脚数量；用于 `gpio.info` 的 `configured` 字段。
     fn configured_count(&self) -> usize {
         0
+    }
+
+    /// 写后回读校验配置：从 `describe` 读回配置，输出方向还核对锁存电平。
+    ///
+    /// 不一致返回 [`GpioError::Backend`]（协议错误码 `Internal`），消息含
+    /// “回读不一致”。后端可覆盖以做寄存器级回读。
+    fn verify_config(&mut self, pin: PinId, expected: &PinConfig) -> Result<(), GpioError> {
+        let description = self.describe(pin)?;
+        if description.config != Some(*expected) {
+            return Err(GpioError::backend(format!(
+                "GPIO 回读不一致：引脚 {pin} 配置与期望不符"
+            )));
+        }
+        if expected.direction == Direction::Output && description.level != Some(expected.level) {
+            return Err(GpioError::backend(format!(
+                "GPIO 回读不一致：引脚 {pin} 电平与期望不符"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 写后回读校验输出电平。
+    fn verify_level(&mut self, pin: PinId, expected: Level) -> Result<(), GpioError> {
+        let description = self.describe(pin)?;
+        if description.level != Some(expected) {
+            return Err(GpioError::backend(format!(
+                "GPIO 回读不一致：引脚 {pin} 电平与期望不符"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -139,7 +183,7 @@ impl GpioError {
     }
 
     /// 构造“保留引脚”错误；原因取引脚表的 `note`。
-    pub fn reserved_pin(spec: &'static PinSpec) -> Self {
+    pub fn reserved_pin(spec: &PinSpec) -> Self {
         let reason = spec.note.trim();
         let message = if reason.is_empty() {
             format!("引脚 {} 已保留", spec.id)
@@ -205,13 +249,13 @@ pub fn lookup(spec: &'static FamilySpec, pin: PinId) -> Result<&'static PinSpec,
 }
 
 /// 保留引脚在 read/write 前直接拒绝。
-pub fn ensure_operable(spec: &'static PinSpec) -> Result<(), GpioError> {
+pub fn ensure_operable(spec: &PinSpec) -> Result<(), GpioError> {
     crate::config::ensure_not_reserved(spec)
 }
 
 /// 校验引脚已配置为输入；否则返回统一错误。
 pub fn ensure_input_mode(
-    spec: &'static PinSpec,
+    spec: &PinSpec,
     config: Option<PinConfig>,
 ) -> Result<PinConfig, GpioError> {
     ensure_operable(spec)?;
@@ -226,7 +270,7 @@ pub fn ensure_input_mode(
 
 /// 校验引脚已配置为输出；否则返回统一错误。
 pub fn ensure_output_mode(
-    spec: &'static PinSpec,
+    spec: &PinSpec,
     config: Option<PinConfig>,
 ) -> Result<PinConfig, GpioError> {
     ensure_operable(spec)?;
@@ -251,11 +295,16 @@ mod tests {
 
     struct DummyPort {
         spec: &'static crate::family::FamilySpec,
+        board: &'static crate::board::BoardProfile,
     }
 
     impl GpioPort for DummyPort {
         fn spec(&self) -> &'static crate::family::FamilySpec {
             self.spec
+        }
+
+        fn board(&self) -> &'static crate::board::BoardProfile {
+            self.board
         }
 
         fn backend(&self) -> BackendKind {
@@ -277,7 +326,7 @@ mod tests {
         fn describe(&mut self, pin: PinId) -> Result<PinDescription, GpioError> {
             let spec = lookup(self.spec, pin)?;
             Ok(PinDescription {
-                spec,
+                spec: *spec,
                 config: None,
                 level: None,
             })
@@ -347,6 +396,7 @@ mod tests {
     fn dummy_port_implements_trait() {
         let mut port = DummyPort {
             spec: ChipFamily::Stm32F1.spec(),
+            board: &crate::board::STM32F1_BLUE_PILL,
         };
         assert_eq!(port.backend(), BackendKind::Virtual);
         assert_eq!(port.spec().chip, "stm32f1");

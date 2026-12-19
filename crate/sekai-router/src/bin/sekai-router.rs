@@ -352,11 +352,13 @@ fn report_agent_error(error: &AgentError) -> i32 {
 /// CLI 配置 → LlmConfig（批处理 / 交互 / prompt 通道共用形状）。
 fn build_llm_config(config: &Config) -> LlmConfig {
     eprintln!(
-        "sekai-router: LLM 模型={} 思考强度={}",
+        "sekai-router: LLM 接口={} 模型={} 思考强度={}",
+        config.api.as_str(),
         config.model,
         config.reasoning_effort.as_deref().unwrap_or("关闭")
     );
     LlmConfig {
+        api: config.api,
         base_url: config.base_url.clone(),
         model: config.model.clone(),
         api_key: config.api_key.clone().unwrap_or_default(),

@@ -6,12 +6,20 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 export const boards = {
-  "esp32": { chip: "esp32", output: "IO25", input: "IO26", mode: "mqtt" },
-  "blue-pill": { chip: "stm32f103c8", output: "PB0", input: "PB1", mode: "tcp" },
-  "discovery": { chip: "stm32f407vg", output: "PB0", input: "PB1", mode: "tcp" },
+  "esp32": {
+    chip: "esp32", board: "esp32-generic", output: "IO25", input: "IO26", mode: "mqtt",
+  },
+  "blue-pill": {
+    chip: "stm32f1", board: "stm32f103c8-blue-pill-loopback",
+    output: "PB0", input: "PB1", mode: "tcp",
+  },
+  "discovery": {
+    chip: "stm32f4", board: "stm32f407vg-discovery",
+    output: "PB0", input: "PB1", mode: "tcp",
+  },
 };
 
-const tools = ["gpio.info", "gpio.config", "gpio.read", "gpio.write"];
+const tools = ["gpio.check", "gpio.config", "gpio.info", "gpio.read", "gpio.write"];
 const fields = (payload) => Object.fromEntries(payload.trim().split(/\s+/).map((part) => part.split("=")));
 
 export async function run({ rpc, board, workerId, broker, startBridge, waitMs, report }) {
@@ -37,9 +45,9 @@ export async function run({ rpc, board, workerId, broker, startBridge, waitMs, r
   if (!instance) throw new Error("Timed out waiting for Worker " + workerId);
   if (!/^[0-9a-f]{16}$/.test(instance.boot_id_hex) || /^0+$/.test(instance.boot_id_hex)
     || !tools.every((name) => instance.tools.includes(name))) {
-    throw new Error("Worker Hello must contain a boot ID and all four GPIO tools");
+    throw new Error("Worker Hello must contain a boot ID and all five GPIO tools");
   }
-  report({ worker: instance, expected: { chip: board.chip, backend: "hardware" } });
+  report({ worker: instance, expected: { chip: board.chip, board: board.board, backend: "hardware" } });
 
   async function checkInstance() {
     if ((await worker())?.boot_id_hex !== instance.boot_id_hex) {
@@ -71,8 +79,8 @@ export async function run({ rpc, board, workerId, broker, startBridge, waitMs, r
 
   const exact = (tool, args, expected) => call(tool, args, expected,
     (actual) => Object.entries(expected).every(([key, value]) => actual[key] === value));
-  const { chip, output, input } = board;
-  await exact("gpio.info", "", { chip, backend: "hardware" });
+  const { chip, board: boardId, output, input } = board;
+  await exact("gpio.info", "", { chip, board: boardId, backend: "hardware" });
   for (const [pin, caps] of [[output, ["out"]], [input, ["in", "pd"]]]) {
     await call("gpio.info", pin, { pin, caps }, (actual) =>
       actual.pin === pin && caps.every((cap) => actual.caps?.split(",").includes(cap)));

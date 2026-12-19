@@ -21,8 +21,9 @@ use esp_hal::gpio::{
     AnyPin, DriveMode, Flex, InputConfig, Level as HalLevel, OutputConfig, Pull as HalPull,
 };
 
+use crate::board::{self, BoardProfile};
 use crate::config::{self, Direction, Level, PinConfig, Pull};
-use crate::family::{ChipFamily, FamilySpec};
+use crate::family::{ChipFamily, FamilySpec, PinSpec};
 use crate::pin::PinId;
 use crate::port::{self, GpioError, GpioPort, PinDescription};
 
@@ -32,6 +33,7 @@ const SLOTS: usize = 40;
 /// ESP32 classic GPIO 端口。
 pub struct Esp32Gpio {
     spec: &'static FamilySpec,
+    board: &'static BoardProfile,
     /// 已 steal 的引脚驱动；下标是引脚槽位（= IO 编号）。
     pins: [Option<Flex<'static>>; SLOTS],
     /// 每个引脚的当前配置；未配置为 `None`。
@@ -39,13 +41,36 @@ pub struct Esp32Gpio {
 }
 
 impl Esp32Gpio {
-    /// 创建后端；必须在 `esp_hal::init` 之后调用，且应用不得再直接使用 GPIO token。
+    /// 创建后端（使用 ESP32 默认板卡）；必须在 `esp_hal::init` 之后调用，
+    /// 且应用不得再直接使用 GPIO token。
     pub fn new() -> Self {
         Self {
             spec: ChipFamily::Esp32.spec(),
+            board: board::default_board(ChipFamily::Esp32),
             pins: core::array::from_fn(|_| None),
             configs: [None; SLOTS],
         }
+    }
+
+    /// 用指定板级 profile 创建后端；profile 的芯片必须是 ESP32。
+    pub fn with_board(board: &'static BoardProfile) -> Result<Self, GpioError> {
+        if board.chip != ChipFamily::Esp32 {
+            return Err(GpioError::invalid(alloc::format!(
+                "板级配置 {} 不属于 ESP32 家族",
+                board.id
+            )));
+        }
+        Ok(Self {
+            spec: ChipFamily::Esp32.spec(),
+            board,
+            pins: core::array::from_fn(|_| None),
+            configs: [None; SLOTS],
+        })
+    }
+
+    /// 当前板级 profile。
+    pub fn board(&self) -> &'static BoardProfile {
+        self.board
     }
 
     /// 取得引脚槽位下标；ESP32 后端只接受 `IO<n>`。
@@ -59,10 +84,7 @@ impl Esp32Gpio {
     }
 
     /// 取得（必要时延迟创建）引脚驱动。
-    fn flex(
-        &mut self,
-        spec: &'static crate::family::PinSpec,
-    ) -> Result<&mut Flex<'static>, GpioError> {
+    fn flex(&mut self, spec: &PinSpec) -> Result<&mut Flex<'static>, GpioError> {
         let slot = Self::slot(spec.id)?;
         if self.pins[slot].is_none() {
             // 安全：见模块文档的安全不变量——调用方保证在 esp_hal::init 之后
@@ -108,13 +130,17 @@ impl GpioPort for Esp32Gpio {
         self.spec
     }
 
+    fn board(&self) -> &'static BoardProfile {
+        self.board
+    }
+
     fn configure(&mut self, pin: PinId, config: PinConfig) -> Result<(), GpioError> {
-        let spec = port::lookup(self.spec, pin)?;
+        let spec = self.board.resolve_id_in(self.spec, pin)?;
         // 保留/能力/方向字段在触碰硬件前统一校验。
-        config::validate_config(spec, &config)?;
+        config::validate_config(&spec, &config)?;
 
         let slot = Self::slot(pin)?;
-        let flex = self.flex(spec)?;
+        let flex = self.flex(&spec)?;
         match config.direction {
             Direction::Input => {
                 flex.set_output_enable(false);
@@ -139,21 +165,21 @@ impl GpioPort for Esp32Gpio {
     }
 
     fn read(&mut self, pin: PinId) -> Result<Level, GpioError> {
-        let spec = port::lookup(self.spec, pin)?;
+        let spec = self.board.resolve_id_in(self.spec, pin)?;
         let slot = Self::slot(pin)?;
-        let config = port::ensure_input_mode(spec, self.configs[slot])?;
+        let config = port::ensure_input_mode(&spec, self.configs[slot])?;
         debug_assert_eq!(config.direction, Direction::Input);
-        let flex = self.flex(spec)?;
+        let flex = self.flex(&spec)?;
         Ok(Level::from_bool(flex.level() == HalLevel::High))
     }
 
     fn write(&mut self, pin: PinId, level: Level) -> Result<(), GpioError> {
-        let spec = port::lookup(self.spec, pin)?;
+        let spec = self.board.resolve_id_in(self.spec, pin)?;
         let slot = Self::slot(pin)?;
-        let mut config = port::ensure_output_mode(spec, self.configs[slot])?;
+        let mut config = port::ensure_output_mode(&spec, self.configs[slot])?;
         debug_assert_eq!(config.direction, Direction::Output);
 
-        let flex = self.flex(spec)?;
+        let flex = self.flex(&spec)?;
         flex.set_level(map_level(level));
 
         // 记录最新锁存电平，供 gpio.info 的 describe 使用。
@@ -163,11 +189,11 @@ impl GpioPort for Esp32Gpio {
     }
 
     fn describe(&mut self, pin: PinId) -> Result<PinDescription, GpioError> {
-        let spec = port::lookup(self.spec, pin)?;
+        let spec = self.board.resolve_id_in(self.spec, pin)?;
         let slot = Self::slot(pin)?;
         let config = self.configs[slot];
         let level = if let Some(config) = config {
-            let flex = self.flex(spec)?;
+            let flex = self.flex(&spec)?;
             Some(match config.direction {
                 Direction::Input => Level::from_bool(flex.level() == HalLevel::High),
                 Direction::Output => Level::from_bool(flex.output_level() == HalLevel::High),

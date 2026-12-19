@@ -49,7 +49,8 @@ GPIO 降级为 `--gpio` opt-in（嵌入式演示用）。
 | 任务（仅 `--dsh-tools`） | `dsh.tools`、`dsh.call`（DSH 工具桥，见 §3.4） |
 
 加 `--gpio esp32|stm32f1|stm32f4`（`--family` 为兼容别名）后**追加**
-`gpio.info` / `gpio.config` / `gpio.read` / `gpio.write`（虚拟 GPIO，见 `docs/sekai-gpio.md`）。
+`gpio.check` / `gpio.info` / `gpio.config` / `gpio.read` / `gpio.write`
+（虚拟 GPIO + 板级诊断/写后回读，见 `docs/sekai-gpio.md`）。
 
 ## 2. 本机能力参考（Tool / Task）
 

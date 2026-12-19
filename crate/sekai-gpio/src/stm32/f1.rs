@@ -51,6 +51,7 @@ const APB2_GPIO_CLOCKS: u32 = (1 << 2) | (1 << 3) | (1 << 4);
 
 impl Stm32Family for F1 {
     const SPEC: &'static FamilySpec = &STM32F1_SPEC;
+    const BOARD: &'static crate::board::BoardProfile = &crate::board::STM32F1_BLUE_PILL;
     type Ports = F1Ports;
     type Rcc = pac::RCC;
 
@@ -60,7 +61,7 @@ impl Stm32Family for F1 {
             .modify(|r, w| unsafe { w.bits(r.bits() | APB2_GPIO_CLOCKS) });
     }
 
-    fn configure(ports: &mut F1Ports, spec: &'static PinSpec, config: PinConfig) {
+    fn configure(ports: &mut F1Ports, spec: &PinSpec, config: PinConfig) {
         let PinId::Port { port, pin } = spec.id else {
             return;
         };
@@ -83,7 +84,7 @@ impl Stm32Family for F1 {
         }
     }
 
-    fn read(ports: &F1Ports, spec: &'static PinSpec) -> Level {
+    fn read(ports: &F1Ports, spec: &PinSpec) -> Level {
         let PinId::Port { port, pin } = spec.id else {
             return Level::Low;
         };
@@ -93,7 +94,7 @@ impl Stm32Family for F1 {
         Level::from_bool(gpio.idr().read().bits() & (1u32 << pin) != 0)
     }
 
-    fn write(ports: &mut F1Ports, spec: &'static PinSpec, level: Level) {
+    fn write(ports: &mut F1Ports, spec: &PinSpec, level: Level) {
         let PinId::Port { port, pin } = spec.id else {
             return;
         };

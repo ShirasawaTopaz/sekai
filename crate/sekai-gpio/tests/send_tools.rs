@@ -5,7 +5,7 @@
 //! `Arc<critical_section::Mutex<RefCell<P>>>`。本文件验证：
 //!
 //! - 注册表与虚拟后端满足 `Send`；
-//! - 四个工具在 `send` 构建下注册并正常调用；
+//! - 五个工具在 `send` 构建下注册并正常调用；
 //! - 处理器可以移动到另一个线程后继续调用（共享 `Arc` 句柄保持状态）；
 //! - 重复注册仍返回 `RegistryError::Duplicate`。
 
@@ -18,8 +18,9 @@ use sekai_gpio::virtual_gpio::VirtualGpio;
 use sekai_gpio::{ChipFamily, register_tools};
 
 /// 计划 §5.3 的 `gpio.info help` 固定文本（逐字，末尾无换行）。
-const EXPECTED_HELP: &str = "gpio tools v1\n\
+const EXPECTED_HELP: &str = "gpio tools v2\n\
 info [help|PIN|port=A]\n\
+check [PIN] [in|out] [level=0|1] [pull=none|up|down] [open_drain=0|1]\n\
 config PIN [in|out] [level=0|1] [pull=none|up|down] [open_drain=0|1]\n\
 read PIN\n\
 write PIN 0|1\n\
@@ -29,7 +30,7 @@ read requires input mode; write requires output mode";
 /// 编译期 `Send` 断言。
 fn assert_send<T: Send>() {}
 
-/// 创建 ESP32 虚拟后端并注册四个 GPIO 工具。
+/// 创建 ESP32 虚拟后端并注册五个 GPIO 工具。
 fn registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     register_tools(&mut registry, VirtualGpio::new(ChipFamily::Esp32)).expect("注册 GPIO 工具");
@@ -69,13 +70,19 @@ fn registry_port_and_boxed_tool_are_send() {
 }
 
 #[test]
-fn registers_and_calls_all_four_tools() {
+fn registers_and_calls_all_five_tools() {
     let mut registry = registry();
-    assert_eq!(registry.len(), 4);
+    assert_eq!(registry.len(), 5);
     let names: Vec<&str> = registry.names().collect();
     assert_eq!(
         names,
-        vec!["gpio.config", "gpio.info", "gpio.read", "gpio.write"]
+        vec![
+            "gpio.check",
+            "gpio.config",
+            "gpio.info",
+            "gpio.read",
+            "gpio.write"
+        ]
     );
 
     assert_eq!(
@@ -84,8 +91,17 @@ fn registers_and_calls_all_four_tools() {
     );
     let summary = call(&mut registry, "gpio.info", "").unwrap();
     assert!(summary.contains("family=esp32"), "{summary}");
+    assert!(summary.contains("board=esp32-generic"), "{summary}");
+    assert!(summary.contains("package=generic"), "{summary}");
     assert!(summary.contains("backend=virtual"), "{summary}");
     assert!(summary.contains("configured=0"), "{summary}");
+
+    let check = call(&mut registry, "gpio.check", "").unwrap();
+    assert!(check.contains("errors=0"), "{check}");
+    assert!(check.contains("warnings=0"), "{check}");
+    let dry_run = call(&mut registry, "gpio.check", "IO4 out level=1").unwrap();
+    assert!(dry_run.contains("mode=output"), "{dry_run}");
+    assert!(dry_run.ends_with("warnings=none"), "{dry_run}");
 
     assert_eq!(
         call(&mut registry, "gpio.config", "IO4 out level=0").unwrap(),

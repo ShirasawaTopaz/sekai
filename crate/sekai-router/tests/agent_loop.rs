@@ -394,7 +394,7 @@ fn multiple_tool_calls_execute_in_order() {
                 "host-gpio",
                 CommandKind::Tool,
                 "gpio.info",
-                b"gpio tools v1",
+                b"gpio tools v2",
             )),
             Ok(ok_result(
                 "host-gpio",
@@ -437,7 +437,7 @@ fn multiple_tool_calls_execute_in_order() {
     let first_result = message_json(&second.messages[3]);
     assert_eq!(
         first_result.get("payload").and_then(Json::as_str),
-        Some("gpio tools v1")
+        Some("gpio tools v2")
     );
     let second_result = message_json(&second.messages[4]);
     assert_eq!(
@@ -1174,7 +1174,7 @@ fn trace_records_redacted_events() {
             "host-gpio",
             CommandKind::Tool,
             "gpio.info",
-            b"gpio tools v1",
+            b"gpio tools v2",
         ))],
         calls,
     );
@@ -1219,7 +1219,7 @@ fn trace_records_redacted_events() {
             .get("result")
             .and_then(Json::as_str)
             .unwrap()
-            .contains("gpio tools v1")
+            .contains("gpio tools v2")
     );
     let usage_event = events
         .iter()

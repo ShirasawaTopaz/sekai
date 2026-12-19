@@ -8,18 +8,23 @@ use sekai::sekai_device_list::DeviceList;
 use sekai::sekai_tool::{RegistryError, ToolContext, ToolHandler, ToolRegistry};
 use sekai::sekai_wire::{CommandError, ErrorCode};
 use sekai_gpio::virtual_gpio::VirtualGpio;
-use sekai_gpio::{ChipFamily, Level, PinId, parse_external_levels, register_tools};
+use sekai_gpio::{
+    BackendKind, BoardPeripheral, BoardProfile, ChipFamily, FamilySpec, GpioError, GpioPort, Level,
+    PeripheralPolicy, PinCaps, PinConfig, PinDescription, PinFlags, PinId, PinOverride,
+    parse_external_levels, register_tools,
+};
 
 /// 计划 §5.3 的 `gpio.info help` 固定文本（逐字，末尾无换行）。
-const EXPECTED_HELP: &str = "gpio tools v1\n\
+const EXPECTED_HELP: &str = "gpio tools v2\n\
 info [help|PIN|port=A]\n\
+check [PIN] [in|out] [level=0|1] [pull=none|up|down] [open_drain=0|1]\n\
 config PIN [in|out] [level=0|1] [pull=none|up|down] [open_drain=0|1]\n\
 read PIN\n\
 write PIN 0|1\n\
 pins: IO4 / PA5\n\
 read requires input mode; write requires output mode";
 
-/// 用指定家族的虚拟后端创建已注册四个工具的注册表。
+/// 用指定家族的虚拟后端创建已注册五个工具的注册表。
 fn registry(family: ChipFamily) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     register_tools(&mut registry, VirtualGpio::new(family)).expect("注册 GPIO 工具");
@@ -100,6 +105,8 @@ fn esp32_summary_matches_contract() {
         "gpio=1\n\
 family=esp32\n\
 chip=esp32\n\
+board=esp32-generic\n\
+package=generic\n\
 backend=virtual\n\
 pins=34\n\
 labels=IO0-IO19,IO21-IO23,IO25-IO27,IO32-IO39\n\
@@ -117,6 +124,8 @@ fn stm32f1_summary_matches_contract() {
         "gpio=1\n\
 family=stm32\n\
 chip=stm32f1\n\
+board=stm32f103c8-blue-pill\n\
+package=LQFP48\n\
 backend=virtual\n\
 ports=A,B,C\n\
 pins=35\n\
@@ -135,6 +144,8 @@ fn stm32f4_summary_matches_contract() {
         "gpio=1\n\
 family=stm32\n\
 chip=stm32f4\n\
+board=stm32f407vg-lqfp100\n\
+package=LQFP100\n\
 backend=virtual\n\
 ports=A,B,C,D,E\n\
 pins=80\n\
@@ -588,14 +599,20 @@ impl ToolHandler for DummyTool {
 }
 
 #[test]
-fn register_tools_registers_four_names() {
+fn register_tools_registers_five_names() {
     let registry = registry(ChipFamily::Esp32);
     let names: Vec<&str> = registry.names().collect();
     assert_eq!(
         names,
-        vec!["gpio.config", "gpio.info", "gpio.read", "gpio.write"]
+        vec![
+            "gpio.check",
+            "gpio.config",
+            "gpio.info",
+            "gpio.read",
+            "gpio.write"
+        ]
     );
-    assert_eq!(registry.len(), 4);
+    assert_eq!(registry.len(), 5);
 }
 
 #[test]
@@ -605,7 +622,396 @@ fn duplicate_gpio_tool_registration_returns_duplicate() {
     let error = register_tools(&mut registry, VirtualGpio::new(ChipFamily::Esp32)).unwrap_err();
     assert_eq!(error, RegistryError::Duplicate);
     // 按 GPIO_TOOL_NAMES 顺序逐个注册，遇到重复立即返回。
+    assert!(registry.contains("gpio.check"));
     assert!(registry.contains("gpio.config"));
     assert!(registry.contains("gpio.info"));
     assert!(!registry.contains("gpio.read"));
+}
+
+// ---------------------------------------------------------------------------
+// 板级 Profile / gpio.check / 写后回读
+// ---------------------------------------------------------------------------
+
+static CUSTOM_OVERRIDES: &[PinOverride] = &[
+    PinOverride {
+        pin: PinId::io(5),
+        present: false,
+        caps: None,
+        flags: None,
+        note: None,
+    },
+    PinOverride {
+        pin: PinId::io(13),
+        present: true,
+        caps: Some(PinCaps::INPUT_ONLY),
+        flags: Some(PinFlags::NONE.with_input_only()),
+        note: Some("board input only"),
+    },
+];
+
+static CUSTOM_PERIPHERALS: &[BoardPeripheral] = &[
+    BoardPeripheral {
+        name: "onboard-led",
+        pins: &[PinId::io(2)],
+        policy: PeripheralPolicy::Reserved,
+    },
+    BoardPeripheral {
+        name: "shared-bus",
+        pins: &[PinId::io(4)],
+        policy: PeripheralPolicy::Advisory,
+    },
+];
+
+static CUSTOM_BOARD: BoardProfile = BoardProfile {
+    id: "esp32-custom-e2e",
+    name: "ESP32 custom e2e",
+    chip: ChipFamily::Esp32,
+    package: "WROOM-32",
+    bootloader: "esptool",
+    peripherals: CUSTOM_PERIPHERALS,
+    pin_overrides: CUSTOM_OVERRIDES,
+};
+
+static BAD_BOARD: BoardProfile = BoardProfile {
+    id: "esp32-bad",
+    name: "ESP32 bad",
+    chip: ChipFamily::Esp32,
+    package: "generic",
+    bootloader: "",
+    peripherals: &[],
+    pin_overrides: &[PinOverride {
+        pin: PinId::io(20),
+        present: true,
+        caps: None,
+        flags: None,
+        note: None,
+    }],
+};
+
+fn custom_registry(board: &'static BoardProfile) -> ToolRegistry {
+    let mut registry = ToolRegistry::new();
+    register_tools(&mut registry, VirtualGpio::with_board(board)).expect("注册 GPIO 工具");
+    registry
+}
+
+#[test]
+fn custom_board_summary_and_pin_detail_reflect_overlay() {
+    let mut registry = custom_registry(&CUSTOM_BOARD);
+    assert_eq!(
+        call(&mut registry, "gpio.info", "").unwrap(),
+        "gpio=1\n\
+family=esp32\n\
+chip=esp32\n\
+board=esp32-custom-e2e\n\
+package=WROOM-32\n\
+backend=virtual\n\
+pins=33\n\
+labels=IO0-IO4,IO6-IO19,IO21-IO23,IO25-IO27,IO32-IO39\n\
+reserved=IO2,IO6-IO11\n\
+input_only=IO13,IO34-IO39\n\
+configured=0"
+    );
+
+    // 隐藏引脚不可见/不可配置。
+    let error = call_err(&mut registry, "gpio.info", "IO5");
+    assert_invalid(&error);
+    assert!(error.message.contains("IO5"), "{}", error.message);
+    let error = call_err(&mut registry, "gpio.config", "IO5 in");
+    assert_invalid(&error);
+
+    // 板级 Reserved 外设：info 可见原因，配置拒绝。
+    assert_eq!(
+        call(&mut registry, "gpio.info", "IO2").unwrap(),
+        "pin=IO2\n\
+caps=in,out,pu,pd,od\n\
+flags=reserved,strap\n\
+note=onboard-led\n\
+mode=unconfigured\n\
+configured=0"
+    );
+    let error = call_err(&mut registry, "gpio.config", "IO2 out");
+    assert_invalid(&error);
+    assert!(error.message.contains("onboard-led"), "{}", error.message);
+    assert!(error.message.contains("保留"), "{}", error.message);
+
+    // overlay 能力/备注生效。
+    assert_eq!(
+        call(&mut registry, "gpio.info", "IO13").unwrap(),
+        "pin=IO13\n\
+caps=in\n\
+flags=input_only\n\
+note=board input only\n\
+mode=unconfigured\n\
+configured=0"
+    );
+    let error = call_err(&mut registry, "gpio.config", "IO13 out");
+    assert_invalid(&error);
+    assert!(error.message.contains("仅支持输入"), "{}", error.message);
+}
+
+#[test]
+fn custom_board_ports_inputs_validation_and_advisory() {
+    let mut port_registry = ToolRegistry::new();
+    register_tools(
+        &mut port_registry,
+        VirtualGpio::with_board_inputs(
+            &CUSTOM_BOARD,
+            &[(PinId::io(4), Level::High), (PinId::io(13), Level::Low)],
+        )
+        .expect("板级注入"),
+    )
+    .expect("注册 GPIO 工具");
+    call(&mut port_registry, "gpio.config", "IO4 in").unwrap();
+    assert_eq!(
+        call(&mut port_registry, "gpio.read", "IO4").unwrap(),
+        "pin=IO4 level=1"
+    );
+
+    // 隐藏/保留引脚注入被拒绝。
+    assert!(matches!(
+        VirtualGpio::with_board_inputs(&CUSTOM_BOARD, &[(PinId::io(5), Level::High)]),
+        Err(GpioError::UnknownPin(_))
+    ));
+    assert!(matches!(
+        VirtualGpio::with_board_inputs(&CUSTOM_BOARD, &[(PinId::io(2), Level::High)]),
+        Err(GpioError::ReservedPin(_))
+    ));
+
+    // Advisory 外设：允许操作但 gpio.check PIN 给出 warning。
+    let check = call(&mut port_registry, "gpio.check", "IO4 in").unwrap();
+    assert_eq!(
+        check,
+        "pin=IO4 mode=input level=0 pull=none open_drain=0 warnings=peripheral:shared-bus"
+    );
+    let check = call(
+        &mut registry_custom_check(),
+        "gpio.check",
+        "IO4 out level=1",
+    )
+    .unwrap();
+    assert_eq!(
+        check,
+        "pin=IO4 mode=output level=1 pull=none open_drain=0 warnings=peripheral:shared-bus"
+    );
+}
+
+fn registry_custom_check() -> ToolRegistry {
+    custom_registry(&CUSTOM_BOARD)
+}
+
+#[test]
+fn gpio_check_board_header_is_exact_for_default_boards() {
+    let cases = [
+        (
+            ChipFamily::Esp32,
+            "gpio=1\n\
+board=esp32-generic\n\
+board_name=ESP32 classic generic\n\
+chip=esp32\n\
+package=generic\n\
+bootloader=esptool\n\
+backend=virtual\n\
+errors=0\n\
+warnings=0",
+        ),
+        (
+            ChipFamily::Stm32F1,
+            "gpio=1\n\
+board=stm32f103c8-blue-pill\n\
+board_name=STM32F103C8 Blue Pill\n\
+chip=stm32f1\n\
+package=LQFP48\n\
+bootloader=stm32-rom\n\
+backend=virtual\n\
+errors=0\n\
+warnings=0",
+        ),
+        (
+            ChipFamily::Stm32F4,
+            "gpio=1\n\
+board=stm32f407vg-lqfp100\n\
+board_name=STM32F407VG LQFP100\n\
+chip=stm32f4\n\
+package=LQFP100\n\
+bootloader=stm32-rom\n\
+backend=virtual\n\
+errors=0\n\
+warnings=0",
+        ),
+    ];
+    for (family, expected) in cases {
+        let mut registry = registry(family);
+        assert_eq!(call(&mut registry, "gpio.check", "").unwrap(), expected);
+    }
+}
+
+#[test]
+fn gpio_check_pin_dry_run_is_read_only_and_reports_warnings() {
+    let mut registry = registry(ChipFamily::Esp32);
+    assert_eq!(
+        call(&mut registry, "gpio.check", "IO4 out level=1").unwrap(),
+        "pin=IO4 mode=output level=1 pull=none open_drain=0 warnings=none"
+    );
+    // dry-run 不改变状态。
+    assert!(
+        call(&mut registry, "gpio.info", "IO4")
+            .unwrap()
+            .contains("mode=unconfigured")
+    );
+    assert!(
+        call(&mut registry, "gpio.info", "")
+            .unwrap()
+            .ends_with("configured=0")
+    );
+
+    // 风险标志 warning。
+    assert_eq!(
+        call(&mut registry, "gpio.check", "IO0 in").unwrap(),
+        "pin=IO0 mode=input level=0 pull=none open_drain=0 warnings=strap"
+    );
+    assert_eq!(
+        call(&mut registry, "gpio.check", "IO1 in").unwrap(),
+        "pin=IO1 mode=input level=0 pull=none open_drain=0 warnings=uart0"
+    );
+    assert_eq!(
+        call(&mut registry, "gpio.check", "IO16 in").unwrap(),
+        "pin=IO16 mode=input level=0 pull=none open_drain=0 warnings=psram"
+    );
+
+    // 已有配置时按当前配置合并预览，仍不改状态。
+    call(&mut registry, "gpio.config", "IO4 out level=0").unwrap();
+    assert_eq!(
+        call(&mut registry, "gpio.check", "IO4 level=1").unwrap(),
+        "pin=IO4 mode=output level=1 pull=none open_drain=0 warnings=none"
+    );
+    assert!(
+        call(&mut registry, "gpio.info", "IO4")
+            .unwrap()
+            .contains("level=0")
+    );
+
+    // 保留/仅输入/Gpio.check 参数错误沿用配置错误码。
+    let error = call_err(&mut registry, "gpio.check", "IO6 in");
+    assert_invalid(&error);
+    assert!(error.message.contains("保留"), "{}", error.message);
+    let error = call_err(&mut registry, "gpio.check", "IO34 out");
+    assert_invalid(&error);
+    assert!(error.message.contains("仅支持输入"), "{}", error.message);
+    let error = call_err(&mut registry, "gpio.check", "IO4 out level=0 level=1");
+    assert_invalid(&error);
+    assert!(error.message.contains("gpio.check"), "{}", error.message);
+    assert!(error.message.contains("重复"), "{}", error.message);
+    let error = call_err(&mut registry, "gpio.check", "IO4 bogus");
+    assert_invalid(&error);
+    assert!(error.message.contains("gpio.check"), "{}", error.message);
+}
+
+#[test]
+fn gpio_check_reports_board_diagnostics_without_failing_call() {
+    let mut registry = custom_registry(&BAD_BOARD);
+    let output = call(&mut registry, "gpio.check", "").unwrap();
+    assert!(output.starts_with("gpio=1\nboard=esp32-bad\n"), "{output}");
+    assert!(output.contains("errors=1\n"), "{output}");
+    assert!(output.contains("warnings=0\n"), "{output}");
+    assert!(
+        output.contains("error=board_override_unknown_pin "),
+        "{output}"
+    );
+    // 诊断调用本身成功，且不改状态。
+    assert!(
+        call(&mut registry, "gpio.info", "")
+            .unwrap()
+            .contains("configured=0")
+    );
+}
+
+struct LyingPort {
+    spec: &'static FamilySpec,
+    board: &'static BoardProfile,
+    config: Option<PinConfig>,
+    lie_config: bool,
+    wrote: bool,
+}
+
+impl GpioPort for LyingPort {
+    fn spec(&self) -> &'static FamilySpec {
+        self.spec
+    }
+
+    fn board(&self) -> &'static BoardProfile {
+        self.board
+    }
+
+    fn backend(&self) -> BackendKind {
+        BackendKind::Virtual
+    }
+
+    fn configure(&mut self, _pin: PinId, config: PinConfig) -> Result<(), GpioError> {
+        if !self.lie_config {
+            self.config = Some(config);
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, _pin: PinId) -> Result<Level, GpioError> {
+        Ok(Level::Low)
+    }
+
+    fn write(&mut self, _pin: PinId, _level: Level) -> Result<(), GpioError> {
+        self.wrote = true;
+        Ok(())
+    }
+
+    fn describe(&mut self, pin: PinId) -> Result<PinDescription, GpioError> {
+        let spec = self.board.resolve_id_in(self.spec, pin)?;
+        let config = if self.lie_config { None } else { self.config };
+        let level = if self.lie_config {
+            None
+        } else if self.wrote {
+            Some(Level::Low)
+        } else {
+            config.map(|config| config.level)
+        };
+        Ok(PinDescription {
+            spec,
+            config,
+            level,
+        })
+    }
+}
+
+#[test]
+fn readback_mismatch_maps_to_internal_error() {
+    let mut registry = ToolRegistry::new();
+    register_tools(
+        &mut registry,
+        LyingPort {
+            spec: ChipFamily::Esp32.spec(),
+            board: &sekai_gpio::board::ESP32_GENERIC,
+            config: None,
+            lie_config: true,
+            wrote: false,
+        },
+    )
+    .unwrap();
+    let error = call_err(&mut registry, "gpio.config", "IO4 out");
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert!(error.message.contains("回读不一致"), "{}", error.message);
+
+    let mut registry = ToolRegistry::new();
+    register_tools(
+        &mut registry,
+        LyingPort {
+            spec: ChipFamily::Esp32.spec(),
+            board: &sekai_gpio::board::ESP32_GENERIC,
+            config: None,
+            lie_config: false,
+            wrote: false,
+        },
+    )
+    .unwrap();
+    call(&mut registry, "gpio.config", "IO4 out level=0").unwrap();
+    let error = call_err(&mut registry, "gpio.write", "IO4 1");
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert!(error.message.contains("回读不一致"), "{}", error.message);
 }

@@ -3,7 +3,7 @@ import test from "node:test";
 import { boards, run } from "./gpio-loopback.mjs";
 
 function fixture(board, settings = {}) {
-  const { chip, output, input } = board;
+  const { chip, board: boardId, output, input } = board;
   const calls = [];
   const reports = [];
   let level = "0";
@@ -14,12 +14,12 @@ function fixture(board, settings = {}) {
     if (method === "link") return { listen_addr: "127.0.0.1:12345" };
     if (method === "workers") return { workers: [{
       worker_id: "chosen", online: true, boot_id_hex: boot,
-      tools: ["gpio.info", "gpio.config", "gpio.read", "gpio.write"],
+      tools: ["gpio.check", "gpio.config", "gpio.info", "gpio.read", "gpio.write"],
     }] };
     const { tool, args } = params;
     if (tool === "gpio.info") {
       return reply(args ? "pin=" + args + "\ncaps=in,out,pu,pd" :
-        "chip=" + chip + "\nbackend=" + (settings.backend ?? "hardware"));
+        "chip=" + chip + "\nboard=" + boardId + "\nbackend=" + (settings.backend ?? "hardware"));
     }
     if (tool === "gpio.config") {
       return reply(args.startsWith(input) ? "pin=" + input + " mode=input pull=down" :

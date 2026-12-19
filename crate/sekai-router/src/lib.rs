@@ -26,7 +26,7 @@
 //! - [`serve`]：`--serve` 无头 JSONL 服务模式（DSH 插件驱动）；
 //! - [`repl`]：行式 REPL 前端；
 //! - [`tui`]：全屏 TUI 前端（ratatui + crossterm）；
-//! - [`llm`]：DeepSeek Chat Completions 客户端与类型；
+//! - [`llm`]：多协议 LLM 客户端与类型（DeepSeek 优化 / OpenAI 兼容 / OpenAI Responses / Anthropic）；
 //! - [`tools`]：LLM 工具 schema、参数解析与服务端策略；
 //! - [`prompt`]：system prompt 构造（含注入防护）；
 //! - [`agent`]：多步 tool-calling agent 循环；

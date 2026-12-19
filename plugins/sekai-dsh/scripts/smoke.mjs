@@ -129,7 +129,7 @@ rl.on('line', (line) => {
     if (!linked) { write({ id, ok: false, error: { code: 'link_error', message: 'not linked' } }); return }
     write({ id, ok: true, result: { count: 1, workers: [
       { worker_id: 'pc-worker', online: true, boot_id: 1, firmware: 'fake-1.0.0', uptime_ms: 42, unix_ms: 0,
-        tools: ['sekai.info', 'gpio.info', 'gpio.read', 'gpio.write'], tasks: ['blink'], workers: [], active_tasks: [] },
+        tools: ['sekai.info', 'gpio.info', 'gpio.check', 'gpio.read', 'gpio.write'], tasks: ['blink'], workers: [], active_tasks: [] },
     ] } })
     return
   }

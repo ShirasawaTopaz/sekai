@@ -46,7 +46,7 @@ node scripts/gpio-loopback.mjs --board discovery --worker stm32-discovery --seri
 .\target\debug\stm32-bridge.exe COM5 127.0.0.1:8765
 ```
 
-脚本核对指定 Worker 的 Hello、芯片、`backend=hardware` 及两脚能力后才配置 GPIO。每步输出 JSON，记录期望、回读及命令结果。成功时 `gpio.read` 依次读出 `0 → 1 → 0` 并确认清理。超时、结果错误、掉线或 Worker 实例改变均返回非零退出码。清理标记为 `unconfirmed` 时，在板上确认输出电平。每次运行重新配置两脚。
+脚本核对指定 Worker 的 Hello（含 5 个 GPIO 工具）、芯片、`board=`（`esp32-generic` / `stm32f103c8-blue-pill-loopback` / `stm32f407vg-discovery`）、`backend=hardware` 及两脚能力后才配置 GPIO。每步输出 JSON，记录期望、回读及命令结果。成功时 `gpio.read` 依次读出 `0 → 1 → 0` 并确认清理。超时、结果错误、掉线或 Worker 实例改变均返回非零退出码。清理标记为 `unconfirmed` 时，在板上确认输出电平。每次运行重新配置两脚。
 
 STM32 使用共享的 `no_std` 直连代码与 GPIO 工具注册表，固件以内存有界的分派器执行即时 GPIO 调用。UART 用 COBS 分帧，校验长度和 CRC-16。每次 TCP 连接产生新的随机 `boot_id`，一个 UART 工具帧处理完毕后再接收下一帧。桥每秒发一次心跳，三秒收不到响应就关闭 TCP 并重连。会话关停后释放 GPIO。旧会话的流缓冲随连接丢弃。
 

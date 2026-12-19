@@ -1119,8 +1119,8 @@ loop {
 > **历史注记**：本节记录的是 2025 重构前的 `sekai-host` 示例（已并入
 > `crate/sekai-worker`）。现行 Worker 的命令行、`--gpio` 与 `pc.*` 能力见
 > [`crate/sekai-worker/README.md`](../crate/sekai-worker/README.md) 与
-> [`docs/sekai-pc-agent.md`](sekai-pc-agent.md) §6；下面的环境变量名与工具数量
-> （"6 内置 + echo + 4 gpio = 11"）不再对应当前实现。
+> [`docs/sekai-pc-agent.md`](sekai-pc-agent.md) §6；下面的环境变量名与旧版工具数量
+> （历史版本为 6 内置 + echo + 4 gpio = 11；M1 后 `gpio.*` 为 5 个）不再对应当前实现。
 
 `sekai-host`（x86 构建产物）使用环境变量：
 
@@ -1135,28 +1135,31 @@ loop {
 | `SEKAI_GPIO_INPUTS` | 否 | 虚拟输入的初始电平，格式 `IO4=1,PA5=0`（可空） |
 
 示例任务：`echo`（返回参数）、`sleep`（参数为 4 字节大端毫秒，默认 1000）。示例工具：`echo`。内置工具无需注册，始终可用。
-启用虚拟 GPIO 时（默认），宿主共注册 6 个内置 + `echo` + 4 个 `gpio.*` 工具（11 个，≤16）；细节见 §12.4。
+历史 `sekai-host` 启用虚拟 GPIO 时（默认）共注册 6 个内置 + `echo` + 4 个 `gpio.*` 工具（11 个，≤16）；
+当前 `gpio.*` 为 5 个工具，见 §12.4。
 
 ### 12.4 GPIO 用户工具（参考实现）
 
 > 本节是参考实现映射，不是协议要求；GPIO 工具是**用户工具**，不改变帧格式、错误码或 `content_type`。
 
-`crate/sekai-gpio` 注册 4 个工具（按名称排序）：
+`crate/sekai-gpio` 注册 5 个工具（按名称排序）：
 
 | 工具 | 文本参数 | 成功结果 | 说明 |
 | --- | --- | --- | --- |
-| `gpio.info` | 空 / `help` / `PIN` / `port=A`（仅 STM32） | 多行 `key=value`；`help` 为固定英文文本 | 家族摘要、单引脚详情、端口列表、自描述帮助 |
-| `gpio.config` | `PIN [in/out] [dir=...] [level=...] [pull=...] [open_drain=...]` | `pin=... mode=... level=... pull=... open_drain=...` | 部分更新；未给方向时沿用当前方向，未配置默认输入 |
+| `gpio.check` | 空 / `PIN [in/out] [dir=...] [level=...] [pull=...] [open_drain=...]` | 无参数：多行 `gpio`/`board`/`board_name`/`chip`/`package`/`bootloader`/`backend`/`errors`/`warnings` + `error=`/`warning=` 行；带 PIN：`pin=... ... warnings=...` | 板级/家族只读诊断与配置 dry-run；不改变状态；无参数 errors>0 时工具调用仍成功 |
+| `gpio.info` | 空 / `help` / `PIN` / `port=A`（仅 STM32） | 多行 `key=value`（含 `board=`/`package=`）；`help` 为固定英文 v2 文本 | 板级家族摘要、单引脚详情、端口列表、自描述帮助 |
+| `gpio.config` | `PIN [in/out] [dir=...] [level=...] [pull=...] [open_drain=...]` | `pin=... mode=... level=... pull=... open_drain=...` | 部分更新；按板级生效表校验；写后回读，不一致 `Internal`（消息含“回读不一致”） |
 | `gpio.read` | `PIN` | `pin=... level=0/1` | 仅允许输入模式 |
-| `gpio.write` | `PIN 0/1`（也接受 `low`/`high`/`on`/`off`） | `pin=... level=0/1` | 仅允许输出模式 |
+| `gpio.write` | `PIN 0/1`（也接受 `low`/`high`/`on`/`off`） | `pin=... level=0/1` | 仅允许输出模式；写后回读，不一致 `Internal` |
 
 - 参数与结果都是 UTF-8 文本，对协议层不透明：参数上限 **256 字节**，结果上限 **1024 字节**（超过返回 `ResultTooLarge`）。
-- 错误码：所有参数/引脚/能力/模式错误都是 `InvalidArgument`；只有共享句柄借用失败或后端异常是 `Internal`。
+- 错误码：所有参数/引脚/能力/模式错误都是 `InvalidArgument`；只有共享句柄借用失败、后端异常或写后回读不一致是 `Internal`。
   协议保留的 `Unsupported`（0x000E）不被 GPIO 工具使用；0x000A 是 `Cancelled`。
-- `gpio.info help` 是唯一非 `key=value` 的结果，内容逐字固定；AI 应先调用它获取语法，再调用
-  `gpio.info` 摘要与 `gpio.info PIN` 确认引脚能力。
+- `gpio.info help` 是唯一非 `key=value` 的结果，内容逐字固定（v2）；AI 应先调用它获取语法，再调用
+  `gpio.check`（板级诊断/dry-run）、`gpio.info` 摘要与 `gpio.info PIN` 确认引脚能力。
 - 工具通过 Hello 的 `tools` 正常通告；工具总数（含 6 个内置工具）不得超过 16。参考实现：
-  ESP32 固件注册 4 个 GPIO 工具（6+4=10）；宿主 `sekai-host` 额外注册 `echo`（默认 11 个）。
+  PC Worker 默认 10 个工具（6 内置 + 4 个 `pc.*`），加 `--gpio` 后 15 个；ESP32 固件注册 5 个 GPIO 工具
+  （6+5=11）；GPIO 运行时测试 6 内置 + echo + 5 GPIO = 12，可再加 4 个 dummy 用户工具达到 16 上限。
 - 完整语法、引脚表、AI 调用流程与安全说明见 `docs/sekai-gpio.md`；ESP32 固件构建/配网/故障排查见
   `docs/sekai-esp32.md`。
 

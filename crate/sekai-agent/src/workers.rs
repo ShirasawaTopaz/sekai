@@ -198,7 +198,10 @@ impl Workers {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .env_remove("SEKAI_LLM_API_KEY")
             .env_remove("DEEPSEEK_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("ANTHROPIC_API_KEY")
             .env_remove("API_KEY")
             .env_remove("SEKAI_WORKER_PROMPT_TOKEN");
         if connect_to.is_none()
